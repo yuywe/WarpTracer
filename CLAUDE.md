@@ -5,11 +5,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 ## Project
 
 WarpTracer is a minimal GPU-accelerated racing simulator built on NVIDIA Warp:
-a box car with vehicle-mounted LiDAR, driving in a flat room, on an elevated oval, a
-PNG occupancy map or a two-layer figure eight, navigated by a reactive
-disparity-extender controller or a PPO policy. Replays
-use Warp's native OpenGL viewer or an offscreen MP4. Active work is on the
-`performance-prototype` branch (not `main`).
+a box car with vehicle-mounted LiDAR, driving a two-layer figure eight, a PNG
+occupancy map or a layered map built by the real car's Cartographer (race_stack),
+navigated by a reactive disparity-extender controller or a PPO policy. A flat walled
+room remains as the physics/LiDAR test arena. Replays use Warp's native OpenGL
+viewer or an offscreen MP4. Active work is on the `performance-prototype` branch
+(not `main`).
 
 ## Commands
 
@@ -17,31 +18,25 @@ Run everything from the repository root; `uv` manages the single root environmen
 (no nested project, no second venv).
 
 ```bash
-uv run warptracer demo                      # 30s disparity navigation -> outputs/disparity.npz (+ .json)
-uv run warptracer demo oval                 # elevated oval -> outputs/oval.npz
-uv run warptracer demo oval-grid --view     # oval with grid LiDAR, then open the native Warp viewer
-uv run warptracer demo oval --video         # render outputs/oval.mp4 offscreen (Colab)
-uv run warptracer demo oval --follow        # top-down camera tracking the car (optional altitude, default 20 m)
+uv run warptracer demo                      # 120 s disparity drive on the bridge -> outputs/bridge.npz (+ .json)
+uv run warptracer demo --view               # ...then open the native Warp viewer (--video: offscreen MP4)
+uv run warptracer demo --follow             # camera tracking the car (optional altitude, default 20 m)
+uv run warptracer demo --map maps/wavy_ring.png   # PNG map (or <prefix>_layers.json) -> outputs/wavy_ring.npz
 uv run warptracer demo --seconds 60         # override one setting; see --help for the rest
-uv run warptracer demo bridge               # two-layer figure eight: under, then over a 0.7 m bridge
-uv run warptracer demo --map maps/wavy_ring.png  # disparity drive on a PNG map -> outputs/wavy_ring.npz
-uv run warptracer demo --help               # scenarios: oval, oval-grid, bridge, disparity, accelerate-brake,
-                                            #   circle, s-turn
 
-uv run warptracer view outputs/oval.npz     # reopen a recording (add --video to render an MP4 instead)
+uv run warptracer view outputs/bridge.npz   # reopen a recording (add --video to render an MP4 instead)
 
 uv run warptracer map maps/my-track.png --resolution 0.05   # create a JSON sidecar + route preview
-uv run warptracer train smoke               # PPO path check on CPU; presets: smoke, oval, large
-uv run warptracer train oval --map maps/my-track.png        # train on a PNG map (oval/large need CUDA)
-uv run warptracer train oval --bridge                       # train on the two-layer bridge figure eight
+uv run warptracer train smoke               # PPO path check on CPU; presets: smoke, gpu, large
+uv run warptracer train gpu                 # PPO on the bridge figure eight (gpu/large need CUDA)
+uv run warptracer train gpu --map maps/my-track.png         # train on a PNG map
+uv run warptracer train gpu --map maps/track_layers.json    # train on a layered Cartographer map from the car
 uv run warptracer evaluate --view           # evaluate outputs/ppo/checkpoint.pt (or --video)
 
 uv run warptracer benchmark                 # quick preset (CPU-friendly) -> outputs/quick.json
-uv run warptracer benchmark navigation      # LiDAR vs. disparity-control throughput; requires CUDA
-uv run warptracer benchmark oval            # navigation on the elevated oval; requires CUDA
+uv run warptracer benchmark navigation      # LiDAR vs. disparity control on the bridge; requires CUDA
 uv run warptracer benchmark batches         # independent-car scaling; requires CUDA
 uv run warptracer benchmark fusion          # fused vs. unfused physics; requires CUDA
-uv run warptracer benchmark grid            # mesh vs. EDT LiDAR on the oval; requires CUDA
 uv run warptracer benchmark --help
 
 uv run --extra dev pytest -q                # run the full test suite
@@ -49,8 +44,8 @@ uv run --extra dev pytest tests/test_disparity.py -q         # single test file
 uv run --extra dev pytest tests/test_disparity.py::test_name -q  # single test
 ```
 
-The `oval`, `navigation`, `grid`, `batches`, and `fusion` presets fail immediately without
-a CUDA GPU; only `quick` (default) runs on CPU. First run compiles Warp kernels.
+The `navigation`, `batches`, and `fusion` presets fail immediately without a CUDA
+GPU; only `quick` (default) runs on CPU. First run compiles Warp kernels.
 Without `--view`/`--video`, demos and evaluation only save the recording; no
 graphics context is created. The viewer needs an NVIDIA CUDA driver and an
 OpenGL context (Warp 1.17 allocates CUDA pinned memory even in its fallback), so
@@ -61,9 +56,10 @@ it can't run on a CPU-only host, though simulating and recording still work ther
 **Physics.** `Simulation` (`simulation.py`) runs a custom planar bicycle model
 (`lean.py`) as hand-written Warp kernels, supporting batched, independent cars
 (`num_envs=N`), terrain-following height/tilt and slope gravity. `bicycle_step` is the
-one integrator; `integrate_bicycle` (room/oval), `integrate_map` (`map_kernels.py`)
+one integrator; `integrate_bicycle` (the flat room), `integrate_map` (`map_kernels.py`)
 and `integrate_layers` (`layer_kernels.py`) wrap it with track-specific collision.
 All read their constants from the `BicycleParams` struct and advance state in place.
+Without a `track`, `Simulation` uses the flat walled room (`scene.Track`).
 
 **Execution model.** `TransitionRunner` (`execution.py`) owns stepping once created
 — don't interleave `sim.step()`/`sim.reset()` with an active runner. A "transition"
@@ -74,28 +70,29 @@ is a fixed bundle of physics substeps plus one LiDAR scan at the end. Two indepe
   substeps of a transition in one kernel).
 Every fused/graph variant is validated bit-for-bit (within tolerance) against
 unfused eager execution before being trusted for timing — see
-`benchmark.py:validate_pair`.
+`benchmark.py:validate_pair`. The runner's controller is `manual`, `disparity`, or
+`circle` (a scripted circle used by the physics/LiDAR benchmarks).
 
-**Driving stack.** `scene.py` holds static geometry (`Track`, `Vehicle` dataclasses);
-`terrain.py` (`OvalTrack`) extends `Track` with the elevated-loop analytic surface
-shared by physics and the LiDAR/playback mesh; `driving.py` holds `DriveConfig`
-(tire/steering force parameters) and scripted driving scenarios.
-Coordinates are Z-up, X-forward, Y-left; poses are `x,y,z,qx,qy,qz,qw`.
+**Driving stack.** `scene.py` holds static geometry (`Track` room, `Vehicle`
+dataclasses); `driving.py` holds `DriveConfig` (tire/steering force parameters).
+`Simulation.run()` takes an optional per-step Python controller callback for
+scripted driving. Coordinates are Z-up, X-forward, Y-left; poses are `x,y,z,qx,qy,qz,qw`.
 
 **Sensing.** `lidar.py` (`MountedLidar`, `LidarConfig`) adapts the vendored ray
 caster in `src/racesense3d/` (copied unchanged from an earlier `sensor-prototype`
 commit — treat as a stable third-party-style dependency, not code to casually
-refactor) to the moving vehicle/track mesh. Scans run on the simulation device;
+refactor) to the moving vehicle and the track's triangle mesh (`track.mesh()`;
+the room builds its own from its walls). Scans run on the simulation device;
 sensing adds no physics forces. The host vehicle is excluded from its own
 ray-casting mesh.
 
 **Navigation.** `disparity.py` (`DisparityController`) implements a range-disparity
 extender (Otterness-style) reading the latest LiDAR scan and writing throttle/brake/
-steering directly into the device command buffer each transition. Room driving has
-an extra corner-latch heuristic (disabled on the oval, which instead converts the
-selected ray to a bounded-lookahead bicycle steering angle). This is a prototype
-heuristic controller, not a collision guarantee or a trained policy — no map,
-localization, RL, or reversing/recovery behavior.
+steering directly into the device command buffer each transition. It converts the
+selected ray to a bounded-lookahead bicycle steering angle and drives closed tracks
+only (map or layered; the room is rejected). This is a prototype heuristic
+controller, not a collision guarantee or a trained policy — no map, localization,
+RL, or reversing/recovery behavior.
 
 **Batches.** `num_envs=N` runs N fully independent cars
 (shared static track geometry, separate everything else — state, scans, controller
@@ -109,25 +106,27 @@ callback controller or a `TransitionRunner`, from a fresh `reset()`, and returns
 embedded versioned JSON scene/metadata strings, no pickle) and `demo.py` also
 writes a `.json` metadata sidecar. `playback.py:play` replays it with
 `warp.render.OpenGLRenderer` (pyglet window; or offscreen frames encoded to MP4
-via ImageIO/FFmpeg). There is no Viser or HTML exporter anymore. Playback only
-replays recorded motion at 30 display FPS and never reruns physics. Rendering
-happens after simulation and is excluded from reported throughput.
+via ImageIO/FFmpeg). Playback only replays recorded motion at 30 display FPS and
+never reruns physics. Rendering happens after simulation and is excluded from
+reported throughput.
 
 **Maps and PPO.** `maps.py` (`MapTrack`, `load_map`) imports occupancy PNGs
 (white = drivable) as flat tracks with 1 m walls. A PNG needs a same-stem `.json`
 sidecar giving meters per pixel. The ROS-style `.yaml` files under `maps/` are not
 read by `maps.py`. `train.py` runs batched PPO from LiDAR plus vehicle features
-(presets `smoke`/`oval`/`large`). Checkpoints embed the map geometry, so
-evaluation and resume restore it without the original files. See `docs/ppo.md` and
-`docs/png-maps.md`.
+(presets `smoke`/`gpu`/`large`) on the bridge figure eight by default, or `--map`.
+`rl_env.py` scores progress along the track's route. Checkpoints embed the map
+geometry, so evaluation and resume restore it without the original files. See
+`docs/ppo.md` and `docs/png-maps.md`.
 
 **Layered tracks.** `layers.py` (`LayeredTrack`, `figure_eight_bridge`) stacks 2.5D
 height layers (floor + decks) so a road can cross over itself; `layer_kernels.py`
 integrates them. Each car carries a layer index and switches only at seams, where
 another layer is drivable at the same height. Physics reads grids; LiDAR/replay use
-a mesh built from them (mesh LiDAR only). PPO trains on the bridge figure eight
-(`train --bridge`); `rl_env.py` treats layered tracks like PNG maps for route
-progress and respawns each car on its route sample's layer. See `docs/layers.md`.
+a mesh built from them. `rl_env.py` respawns each car on its route sample's layer.
+`scan_layers.py` builds a layered track from race_stack's per-layer Cartographer
+maps (`load_map("<prefix>_layers.json")`, so `--map` takes it): heights from the
+mapping lap's IMU pitch, roads out to the mapped walls. See `docs/layers.md`.
 
 **CLI.** `cli.py` is a thin dispatcher (`demo`, `benchmark`, `train`, `evaluate`,
 `map`, `view`) to the `main` of `demo.py`, `benchmark.py`, `train.py`, `maps.py`
@@ -139,19 +138,20 @@ duration combinations so adding a new benchmark preset is a dict entry plus
 
 - Units throughout are meters, kilograms, seconds, radians.
 - When changing physics, tire forces, or terrain, re-run the relevant
-  parity/validation tests (`test_lean.py`, `test_oval.py`, `test_slope_gravity.py`,
+  parity/validation tests (`test_lean.py`, `test_slope_gravity.py`, `test_layers.py`,
   `test_benchmark.py`'s `validate_pair` path) — fused/graph paths are only trusted
   because they're checked against unfused eager execution.
 - `docs/` has the authoritative behavioral detail for vehicle/sensor parameters
-  (`docs/reference.md`), the disparity controller (`docs/navigation.md`), the oval
-  track (`docs/tracks.md`), benchmark presets/units (`docs/benchmarking.md`),
-playback/video (`docs/playback.md`), grid LiDAR (`docs/grid-lidar.md`), layered tracks (`docs/layers.md`), PNG maps
-(`docs/png-maps.md`) and PPO (`docs/ppo.md`).
+  (`docs/reference.md`), the disparity controller (`docs/navigation.md`), benchmark
+  presets/units (`docs/benchmarking.md`), playback/video (`docs/playback.md`),
+  layered tracks and Cartographer maps (`docs/layers.md`), PNG maps
+  (`docs/png-maps.md`) and PPO (`docs/ppo.md`).
   Prefer updating these alongside behavior changes rather than duplicating detail
   in code comments.
 - `VALIDATION.md` records point-in-time test/behavior validation runs (including
   GPU results that can't be reproduced in a CPU-only environment) — treat it as a
-  changelog of verification evidence, not living documentation.
+  changelog of verification evidence, not living documentation. Entries about the
+  removed oval track and grid LiDAR are kept and marked as removed.
 - There is an untracked top-level `racesense3d/` directory (a separate nested
   checkout with its own `.venv`) alongside the tracked `src/racesense3d/` package —
   these are different things; don't confuse them, and don't assume the top-level

@@ -23,19 +23,19 @@ junction or multiple loops needs an explicit route (below).
 Train with the usual preset and one map option:
 
 ```bash
-uv run warptracer train oval --map maps/my-track.png
+uv run warptracer train gpu --map maps/my-track.png
 uv run warptracer evaluate --view
 ```
 
-Here `oval` selects the existing 1,024-car **training settings**; `--map` replaces
-the oval geometry. `large` selects 4,096 cars; `smoke` checks the path on CPU.
+Here `gpu` selects the 1,024-car **training settings**; `--map` replaces the default
+bridge figure eight. `large` selects 4,096 cars; `smoke` checks the path on CPU.
 Both `.png` and `.json` paths work with `--map`. The PNG path uses its same-stem
 JSON sidecar. The output directory is still `outputs/ppo`; use a different
 `--output` directory if you want to keep another experiment's checkpoints.
 
 The checkpoint embeds the occupancy bitmap, route, scale and origin. Evaluation
 and resume restore that geometry even if the original PNG/JSON files are moved.
-Existing oval checkpoints remain supported. Resume cannot switch to a new map.
+Resume cannot switch to a new map.
 
 ## Record a disparity drive
 
@@ -43,8 +43,7 @@ Existing oval checkpoints remain supported. Resume cannot switch to a new map.
 uv run warptracer demo --map maps/wavy_ring.png
 ```
 
-This drives the disparity controller on the map for 120 s with grid LiDAR and
-writes `outputs/<map name>.npz` and `.json`, including `lap_progress` along the
+This drives the disparity controller on the map for 120 s and writes `outputs/<map name>.npz` and `.json`, including `lap_progress` along the
 route. `maps/wavy_ring.png` is a 20 x 20 m ring at 0.05 m/pixel whose centerline
 radius (6 m ± about 1.1 m) and lane width (1.6 to 2.4 m) vary with angle, so no
 two places look alike to a scan matcher; the controller laps it about 3.7 times
@@ -57,7 +56,7 @@ Open [the PPO notebook](https://colab.research.google.com/github/yuywe/WarpTrace
 After setup, set `use_png = True`, set `meters_per_pixel`, and run the map cell.
 Upload one PNG when prompted. The cell creates the sidecar, validates it and
 displays the route preview. Continue with the normal training/evaluation cells.
-Leave `use_png = False` for the original elevated oval. Resuming restores the
+Leave `use_png = False` for the bridge figure eight. Resuming restores the
 checkpoint map without requiring another upload; leave `use_png = False` in
 that case.
 
@@ -92,11 +91,12 @@ diagrams should first be converted into an occupancy mask.
 
 ## Runtime behavior and limits
 
-- PNG pixels become one shared EDT geometry used by all cars; preprocessing and
-  route extraction run once on CPU. Full 3D LiDAR rays run in Warp against flat
-  ground and finite-height walls. No sensor triangle mesh is constructed.
+- PNG pixels become one shared geometry used by all cars; preprocessing and
+  route extraction run once on CPU. Collision reads a clearance grid; LiDAR casts
+  against a mesh of vertical walls traced halfway between free and occupied
+  pixels, the same mesh replay draws.
 - Map collision uses a conservative circle enclosing the 0.52 x 0.26 m chassis
-  (radius about 0.291 m), plus distance-field discretization margins. It checks
+  (radius about 0.291 m), plus clearance-grid discretization margins. It checks
   the swept motion at every 240 Hz substep. Narrow lanes may be rejected even
   where a precisely aligned rectangle could fit.
 - Cars spawn along the validated route with the existing small heading variation.
@@ -107,8 +107,7 @@ diagrams should first be converted into an occupancy mask.
 - PNGs are limited to four million pixels. Resolution controls physical scale,
   not resampling: resizing the image requires updating meters per pixel. Coarse
   cells produce coarser LiDAR surfaces and more conservative collisions.
-- Warp playback includes a flat road and extruded wall outlines derived
-  from the sensor field. Rendering meshes are created only for replay.
+- Warp playback draws a flat road and the LiDAR's wall mesh.
 - This adds occupancy maps, not height-map import, SLAM, bridges, map randomization
   or interacting cars. GPU throughput and learning on a new map still need testing
   on your CUDA machine/Colab.

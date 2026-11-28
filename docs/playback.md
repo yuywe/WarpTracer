@@ -7,15 +7,16 @@ OpenGL window/context; ImageIO/FFmpeg only encode the rendered frames as MP4.
 ## On your GPU computer
 
 ```bash
-uv run warptracer demo oval-grid --view
+uv run warptracer demo --view
 ```
 
-The demo simulates, saves `outputs/oval-grid.npz`, then opens a native window.
+The demo simulates the bridge figure eight, saves `outputs/bridge.npz`, then opens
+a native window.
 For a trained policy, use `uv run warptracer evaluate --view`.
 To reopen any recording:
 
 ```bash
-uv run warptracer view outputs/oval-grid.npz
+uv run warptracer view outputs/bridge.npz
 ```
 
 Space pauses/resumes, Left/Right seek by one display frame, and R restarts.
@@ -28,15 +29,15 @@ movement never reruns physics. This is recorded playback, not a live training vi
 The driving and PPO notebooks request video automatically. The equivalent commands are:
 
 ```bash
-uv run warptracer demo oval-grid --video
+uv run warptracer demo --video
 uv run warptracer evaluate --video
 ```
 
-These use Warp to render offscreen, then encode `outputs/oval-grid.mp4` or
+These use Warp to render offscreen, then encode `outputs/bridge.mp4` or
 `outputs/ppo/evaluation.mp4`. The notebook displays the video with ordinary
 play/pause/seeking controls. Its camera is fixed. Download the NPZ and use the
 native viewer locally to move the camera interactively. To render an existing
-recording, use `uv run warptracer view outputs/oval-grid.npz --video`.
+recording, use `uv run warptracer view outputs/bridge.npz --video`.
 
 ## Recordings and requirements
 

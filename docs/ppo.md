@@ -1,20 +1,21 @@
-# PPO on the elevated oval
+# PPO
 
 PPO controls steering and forward throttle/braking from 108 LiDAR beams and six
-vehicle/terrain features. Cars are independent copies of the chosen map. Training uses
-lean physics, uncached EDT sensing and 60 Hz control (four 240 Hz substeps).
+vehicle/terrain features. Cars are independent copies of the chosen track: by
+default the two-layer bridge figure eight, or a PNG or layered map. Training uses
+lean physics, mesh LiDAR and 60 Hz control (four 240 Hz substeps).
 
 ## Run it
 
 ```bash
 uv run warptracer train smoke
-uv run warptracer train oval
+uv run warptracer train gpu
 uv run warptracer evaluate
 ```
 
 The smoke preset uses CPU and checks the complete training/checkpoint path. It
-is too short to learn to race. `oval` requires CUDA and uses 1,024 cars; `large`
-uses 4,096. Start with `oval`: higher simulator throughput does not establish
+is too short to learn to race. `gpu` requires CUDA and uses 1,024 cars; `large`
+uses 4,096. Start with `gpu`: higher simulator throughput does not establish
 which batch size trains best. PyTorch 2.8 is a base dependency, so every
 environment installs it (several GB, mostly bundled CUDA libraries) even if you
 only use the demos or benchmarks. Linux's default PyPI wheel is already
@@ -27,18 +28,17 @@ the training command. The preset still controls the training budget and car coun
 See [PNG maps](png-maps.md) for the short local workflow and Colab upload cell.
 Map geometry is embedded in checkpoints and automatically restored for evaluation/resume.
 
-Add `--bridge` instead to train on the two-layer figure eight from
-[layered tracks](layers.md), which drives under and then over its own bridge:
-`uv run warptracer train oval --bridge`. Layered tracks use mesh LiDAR (a single
-height field cannot represent the deck overhang), so `lidar_exhaustions` is
-always 0 and `max_march_iterations` is null in the training log. Respawned cars
-start on the layer of their route sample, tilted to its surface; progress
-follows the route, so the bridge and the road under it count separately.
+Without `--map`, cars train on the two-layer figure eight from
+[layered tracks](layers.md), which drives under and then over its own bridge.
+Respawned cars start on the layer of their route sample, tilted to its surface;
+progress follows the route, so the bridge and the road under it count separately.
+A layered track mapped by the car's Cartographer trains the same way with
+`--map <prefix>_layers.json` (see [layered tracks](layers.md#maps-from-the-car-cartographer)).
 
 | Preset | Device | Cars | Steps per car per rollout | PPO updates | Aggregate transitions |
 | --- | --- | ---: | ---: | ---: | ---: |
 | `smoke` | CPU | 8 | 32 | 3 | 768 |
-| `oval` | CUDA | 1,024 | 64 | 300 | 19,660,800 |
+| `gpu` | CUDA | 1,024 | 64 | 300 | 19,660,800 |
 | `large` | CUDA | 4,096 | 32 | 300 | 39,321,600 |
 
 One PPO update collects a rollout, computes GAE, then performs four shuffled
@@ -58,7 +58,7 @@ log records and records newer than that checkpoint. Resume adds updates to its
 saved configuration:
 
 ```bash
-uv run warptracer train oval --resume outputs/ppo/checkpoint.pt
+uv run warptracer train gpu --resume outputs/ppo/checkpoint.pt
 ```
 
 `--updates`, `--envs`, `--seed` and `--output` are optional overrides, not required
@@ -69,10 +69,10 @@ but exact stochastic continuation is only expected on the same device/runtime.
 ## Colab
 
 Open [the PPO notebook](https://colab.research.google.com/github/yuywe/WarpTracer/blob/performance-prototype/notebooks/ppo_colab.ipynb)
-and select a GPU runtime. Run setup, then training with `preset = "oval"`.
+and select a GPU runtime. Run setup, then training with `preset = "gpu"`.
 The notebook streams progress, evaluates the checkpoint, plots training history,
 and downloads a zip containing the checkpoint, logs, portable NPZ recording and Warp-rendered MP4.
-The `large` preset is optional after `oval` succeeds. No account or external
+The `large` preset is optional after `gpu` succeeds. No account or external
 logging service is required.
 
 Evaluation creates a separate one-car environment and uses deterministic actions
@@ -95,9 +95,8 @@ Rendering is optional and happens after evaluation; [viewing details](playback.m
 by the next step; rollouts copy them. `final_observation` is the freshly sensed
 state before auto-reset. Finished cars receive new random centerline phases and
 small heading perturbations; survivors keep their state and scan. RNG sequences
-are owned by individual cars and depend on their episode counts. With grid
-LiDAR the second launch marches only reset cars, not the whole batch; mesh LiDAR
-(layered tracks) rescans every car, which leaves survivors' ranges unchanged.
+are owned by individual cars and depend on their episode counts. The second scan
+after respawning covers every car, which leaves survivors' ranges unchanged.
 
 CUDA arrays alias Torch buffers without host transfers. Warp kernels and captured
 environment graphs run on the current Torch CUDA stream. Policy inference and
@@ -106,9 +105,8 @@ Warp stream because Torch's default CUDA stream cannot be captured. Setup waits
 order the two streams; graph replay follows the caller's current Torch stream.
 Nested scopes reuse an existing wrapper for the same external stream handle.
 The rollout never calls `done.any()` or copies
-per-car observations to CPU. Aggregate episode statistics, timing and LiDAR
-convergence checks are inspected between updates. Training refuses an exhausted
-EDT scan instead of silently learning from an incomplete one.
+per-car observations to CPU. Aggregate episode statistics and timing are
+inspected between updates.
 
 | Input/output | Meaning |
 | --- | --- |
@@ -116,15 +114,15 @@ EDT scan instead of silently learning from an incomplete one.
 | Action 1 | Positive throttle, negative brake, zero coasting; throttle is disabled at 6 m/s |
 | Observation 0–107 | Ranges clipped/normalized to 10 m; misses are 1 |
 | Observation 108–111 | Forward/lateral velocity, yaw rate, applied steering; fixed physical scaling |
-| Observation 112–113 | Terrain grade along/across the vehicle heading, normalized to 20%; layered tracks read it from the chassis tilt |
-| Reward | 5 × signed local centerline arc progress in meters, minus 0.01 per simulated second |
-| Collision/off-track/nonfinite/stall | Terminal, reward -5; stall means speed ≤0.05 m/s for 600 transitions |
+| Observation 112–113 | Surface grade along/across the chassis, from its tilt, normalized to 20%; zero on flat maps |
+| Reward | 5 × signed route arc progress in meters, minus 0.01 per simulated second |
+| Collision/nonfinite/stall | Terminal, reward -5; stall means speed ≤0.05 m/s for 600 transitions |
 | Completed forward lap | Additional reward +5, once per lap; the episode continues |
 | Episode time limit | Truncated after 3,600 transitions; retains the pre-reset critic bootstrap |
 
 Spawns start at 0.5 m/s. Observations do not expose global coordinates or the
-reward's centerline phase. Lap progress wraps signed angle increments around the
-oval, so crossing the ±π boundary neither awards a full lap nor loses progress;
+reward's route phase. Lap progress is route arc length as an angle (2π per lap) and
+wraps signed increments, so crossing the start line neither awards a full lap nor loses progress;
 driving backward produces negative progress. Laps count from each car's spawn
 point; rolling back over a lap line and re-crossing it pays nothing new. In the
 training log, `successful_laps` counts laps completed during the update and
@@ -173,9 +171,9 @@ Warp interoperability: [v1.17 stream_from_torch](https://nvidia.github.io/warp/v
 
 ## Limits
 
-Supported tasks are the analytic elevated oval and flat PNG occupancy tracks,
-with uncached EDT LiDAR, and layered tracks (the generated bridge figure eight)
-with mesh LiDAR, all on lean physics. Height-map import, domain randomization,
+Supported tasks are flat PNG occupancy tracks and layered tracks (the generated
+bridge figure eight or one mapped by the car), with mesh LiDAR on lean physics.
+Checkpoints from the removed oval track no longer load. Domain randomization,
 reverse driving, multi-car interactions and calibrated tire dynamics remain future
 work. Slope gravity applies during training, so checkpoints from before it was
 added were trained on different dynamics and should be retrained. The environment is a Torch vector interface, not a Gymnasium adapter.

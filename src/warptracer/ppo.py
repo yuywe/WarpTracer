@@ -11,7 +11,6 @@ import time
 import torch
 from torch import nn
 from torch.nn import functional as F
-import warp as wp
 
 
 @dataclass(frozen=True)
@@ -143,8 +142,6 @@ class PPO:
     @torch.no_grad()
     def collect(self):
         self.episode_stats.zero_()
-        with self.env._scope():
-            self.env.sim.lidar.reset_statistics()
         b, e = self.buffer, self.env
         for t in range(self.config.rollout_steps):
             # Public env outputs are borrowed buffers, so store a COPY before step.
@@ -203,12 +200,6 @@ class PPO:
         advantages, returns = self.collect()
         self._sync()
         collected = time.perf_counter()
-        sensor = self.env.sim.lidar.sensor
-        # Only the grid marcher can exhaust a ray; mesh LiDAR (layered tracks) cannot.
-        marched = hasattr(sensor, "limit_counts")
-        exhaustion = int(wp.to_torch(sensor.limit_counts).sum().item()) if marched else 0
-        if exhaustion:
-            raise RuntimeError(f"PPO rollout contained {exhaustion} exhausted LiDAR rays; not updating from incomplete scans")
         if not torch.isfinite(advantages).all() or not torch.isfinite(returns).all():
             raise RuntimeError("Nonfinite rollout returns/advantages")
         metrics, stopped = self.update(advantages, returns)
@@ -228,9 +219,7 @@ class PPO:
                 "mean_episode_laps": laps / episodes if episodes else None,
                 "rollout_seconds": collected-start, "update_seconds": end-collected,
                 "rollout_transitions_per_second": self.batch_size / (collected-start),
-                "training_transitions_per_second": self.batch_size / (end-start),
-                "lidar_exhaustions": exhaustion,
-                "max_march_iterations": int(wp.to_torch(sensor.iteration_maxima).max().item()) if marched else None}
+                "training_transitions_per_second": self.batch_size / (end-start)}
 
     def state_dict(self):
         return {"format_version": 1, "ppo_config": asdict(self.config), "agent": self.agent.state_dict(),

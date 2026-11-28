@@ -10,31 +10,26 @@ from .simulation import Simulation
 from .lidar import LidarConfig
 from .disparity import DisparityConfig
 from .execution import TransitionRunner
-from .terrain import OvalTrack
-from .layers import figure_eight_bridge
+from .layers import LayeredTrack, figure_eight_bridge
 from .maps import load_map
 from .playback import play, save_recording
-
-SCENARIOS = ("oval", "oval-grid", "bridge", "disparity", "accelerate-brake", "circle", "s-turn")
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="warptracer demo",
-                                     description="30-second LiDAR navigation replay; choose a scenario or override a setting")
-    parser.add_argument("scenario", nargs="?", choices=SCENARIOS, default="disparity")
-    parser.add_argument("--backend", choices=("eager", "graph"), default="graph", help="Execution backend for disparity navigation")
+                                     description="Disparity-controller drive on the bridge figure eight or a map, "
+                                                 "recorded for replay")
+    parser.add_argument("--map", type=Path, default=None,
+                        help="A PNG map (PNG with a JSON sidecar, or the JSON) or a layered Cartographer map "
+                             "(<prefix>_layers.json) instead of the bridge; saves outputs/<map name>.npz")
+    parser.add_argument("--backend", choices=("eager", "graph"), default="graph", help="Execution backend")
     parser.add_argument("--max-speed", type=float, default=1.5, help="Disparity target speed limit in m/s")
     parser.add_argument("--device", default=None, help="cpu or cuda:0; default selects available CUDA")
-    parser.add_argument("--seconds", type=float, default=None)
+    parser.add_argument("--seconds", type=float, default=120.0)
     parser.add_argument("--physics-hz", type=int, default=240)
     parser.add_argument("--record-fps", type=int, default=30)
     parser.add_argument("--lidar-beams", type=int, default=LidarConfig.beams, help="Rays per scan (default: 108)")
     parser.add_argument("--lidar-hz", type=int, default=60, help="Scan rate (default: 60), must divide physics Hz")
-    parser.add_argument("--lidar-backend", choices=("mesh", "grid"), default=None,
-                        help="oval-grid and --map select grid; other demos select mesh")
-    parser.add_argument("--map", type=Path, default=None,
-                        help="Drive the disparity demo on a PNG map (PNG with a JSON sidecar, or the JSON); "
-                             "saves outputs/<map name>.npz")
     display = parser.add_mutually_exclusive_group()
     display.add_argument("--view", action="store_true", help="Open the recorded run in Warp's native viewer")
     display.add_argument("--video", action="store_true", help="Render an MP4 with Warp (Colab/offscreen)")
@@ -43,48 +38,23 @@ def main(argv=None):
                              "optional meters of altitude (default 20); useful on large tracks")
     parser.add_argument("--output", type=Path, default=Path("outputs"))
     args = parser.parse_args(argv)
-    oval = args.scenario in ("oval", "oval-grid")
-    bridge = args.scenario == "bridge"
-    png_map = args.map is not None
-    if png_map and args.scenario != "disparity":
-        parser.error("--map drives the disparity scenario; leave the scenario out")
-    navigation = args.scenario == "disparity" or oval or bridge
-    lidar_backend = args.lidar_backend or ("grid" if args.scenario == "oval-grid" or png_map else "mesh")
-    if lidar_backend == "grid" and not (oval or png_map):
-        parser.error("Grid LiDAR requires the oval, oval-grid or a --map demo")
-    if lidar_backend == "mesh" and png_map:
-        parser.error("PNG maps use grid LiDAR")
-    if png_map:
-        try:
-            track = load_map(args.map)
-        except (ValueError, OSError, KeyError) as error:
-            parser.error(str(error))
-    else:
-        track = OvalTrack() if oval else figure_eight_bridge() if bridge else None
-    loop = oval or bridge or png_map
-    sim = Simulation(track=track,
-                     scenario="drive" if navigation else args.scenario, device=args.device, physics_hz=args.physics_hz,
-                     lidar=LidarConfig(beams=args.lidar_beams, frequency=args.lidar_hz, backend=lidar_backend))
-    duration = args.seconds if args.seconds is not None else 120.0 if loop else 30.0 if navigation else 10.0
-    runner = None
-    if navigation:
-        runner = TransitionRunner(sim, controller="disparity", backend=args.backend, integrator="fused",
-                                  substeps=sim.lidar_stride, disparity_config=DisparityConfig(max_speed=args.max_speed))
-    trajectory = sim.run(duration, args.record_fps, runner=runner)
-    if runner is not None:
-        trajectory.metadata["disparity"] = asdict(runner.navigator.config)
-    if oval:
-        a, b = sim.track.center_axes
-        phase = np.unwrap(np.arctan2(trajectory.poses[:, 1] / b, trajectory.poses[:, 0] / a))
-        progress = max(0.0, float((phase[-1] - phase[0]) / (2 * np.pi)))
-    elif bridge or png_map:
-        progress = max(0.0, sim.track.route_progress(trajectory.poses))
-    if loop:
-        trajectory.metadata["lap_progress"] = progress
-        trajectory.metadata["completed_laps"] = int(progress)
+    try:
+        track = load_map(args.map) if args.map else figure_eight_bridge()
+    except (ValueError, OSError, KeyError) as error:
+        parser.error(str(error))
+    layered = isinstance(track, LayeredTrack)
+    sim = Simulation(track=track, device=args.device, physics_hz=args.physics_hz,
+                     lidar=LidarConfig(beams=args.lidar_beams, frequency=args.lidar_hz))
+    runner = TransitionRunner(sim, controller="disparity", backend=args.backend, integrator="fused",
+                              substeps=sim.lidar_stride, disparity_config=DisparityConfig(max_speed=args.max_speed))
+    trajectory = sim.run(args.seconds, args.record_fps, runner=runner)
+    trajectory.metadata["disparity"] = asdict(runner.navigator.config)
+    progress = max(0.0, track.route_progress(trajectory.poses))
+    trajectory.metadata["lap_progress"] = progress
+    trajectory.metadata["completed_laps"] = int(progress)
     args.output.mkdir(parents=True, exist_ok=True)
-    stem = args.output / (sim.track.name if png_map else args.scenario)
-    recording = save_recording(trajectory, sim.track, sim.vehicle, stem)
+    stem = args.output / ("bridge" if args.map is None else track.name)
+    recording = save_recording(trajectory, track, sim.vehicle, stem)
     stem.with_suffix(".json").write_text(json.dumps(trajectory.metadata, indent=2) + "\n")
     print(f"Recording: {recording}; view with: uv run warptracer view {recording}")
     print(f"{trajectory.metadata['simulated_seconds']:.2f} simulated seconds; "
@@ -93,22 +63,16 @@ def main(argv=None):
     speed = np.linalg.norm(trajectory.velocities[:, :2], axis=1)
     print(f"Recorded speed: peak {speed.max():.2f} m/s; final {speed[-1]:.3f} m/s.")
     scans = trajectory.lidar
-    print(f"LiDAR: {lidar_backend}; {scans.ranges.shape[1]} beams at {args.lidar_hz} Hz; "
+    print(f"LiDAR: {scans.ranges.shape[1]} beams at {args.lidar_hz} Hz; "
           f"{len(scans.times)} saved scans; {100 * scans.valid.mean():.1f}% valid returns.")
-    if png_map:
-        print(f"Map {sim.track.name}: route {sim.track.route_length:.1f} m; "
-              f"lap progress {trajectory.metadata['lap_progress']:.2f}.")
-    elif oval:
-        print(f"Completed laps: {trajectory.metadata['completed_laps']}; elevation range: {np.ptp(trajectory.poses[:, 2]):.3f} m.")
-    elif bridge:
-        elevated = trajectory.poses[:, 2] > sim.drive.ride_height(sim.vehicle) + .35
-        print(f"Completed laps: {trajectory.metadata['completed_laps']}; "
-              f"{100 * elevated.mean():.0f}% of samples on the upper half of the {sim.track.route[:, 2].max():.2f} m bridge.")
-    if runner is not None:
-        print(f"Wall-contact substeps: {trajectory.metadata['wall_contact_substeps']}")
+    print(f"Map {track.name}: route {track.route_length:.1f} m; lap progress {progress:.2f}.")
+    if layered:
+        elevated = trajectory.poses[:, 2] > sim.drive.ride_height(sim.vehicle) + track.route[:, 2].max() / 2
+        print(f"{100 * elevated.mean():.0f}% of samples on the upper half of the {track.route[:, 2].max():.2f} m deck.")
+    print(f"Wall-contact substeps: {trajectory.metadata['wall_contact_substeps']}")
     if args.view or args.video:
         try:
-            path = play(trajectory, sim.track, sim.vehicle, video=stem.with_suffix(".mp4") if args.video else None,
+            path = play(trajectory, track, sim.vehicle, video=stem.with_suffix(".mp4") if args.video else None,
                         device=sim.device, follow_height=args.follow)
         except (RuntimeError, OSError) as error:
             parser.error(f"Recording saved to {recording}. {error}")

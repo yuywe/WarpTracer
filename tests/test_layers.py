@@ -26,7 +26,7 @@ def track():
 
 
 def car(device="cpu", n=1):
-    return Simulation(track=figure_eight_bridge(), scenario="drive", device=device,
+    return Simulation(track=figure_eight_bridge(), device=device,
                       num_envs=n, lidar=LidarConfig(frequency=60))
 
 
@@ -119,16 +119,10 @@ def test_layered_variants_match_unfused_eager(device, backend, integrator):
 
 
 def test_short_bridge_command_exports_layered_track(tmp_path):
-    main(["demo", "bridge", "--seconds", ".2", "--output", str(tmp_path)])
+    main(["demo", "--seconds", ".2", "--output", str(tmp_path)])
     report = json.loads((tmp_path / "bridge.json").read_text())
     assert report["track_kind"] == "layered" and report["track"]["kind"] == "layered"
     assert report["completed_laps"] == 0 and report["wall_contact_substeps"] == 0
-
-
-def test_layered_track_rejects_grid_lidar(track):
-    with pytest.raises(ValueError, match="Grid LiDAR"):
-        Simulation(track=track, scenario="drive", device="cpu",
-                   lidar=LidarConfig(backend="grid"))
 
 
 def _surface_error(track, poses, layers, ride):
@@ -216,17 +210,16 @@ def test_bridge_ppo_smoke_trains_and_evaluates(tmp_path):
     torch = pytest.importorskip("torch")
     from warptracer.train import evaluate, main as train
     output = tmp_path / "ppo"
-    train(["smoke", "--updates", "1", "--bridge", "--output", str(output)])
+    train(["smoke", "--updates", "1", "--output", str(output)])
     state = torch.load(output / "checkpoint.pt", weights_only=True)
     assert state["environment"]["track"]["kind"] == "layered"
     assert json.loads((output / "config.json").read_text())["map"] == "figure-eight-bridge"
-    log = json.loads((output / "training.jsonl").read_text().splitlines()[0])
-    assert log["lidar_exhaustions"] == 0 and log["max_march_iterations"] is None
+    assert json.loads((output / "training.jsonl").read_text().splitlines()[0])["iteration"] == 1
     state["environment"]["config"]["max_steps"] = 1
     torch.save(state, output / "checkpoint.pt")
     evaluate([str(output / "checkpoint.pt"), "--device", "cpu", "--output", str(output / "evaluation")])
     metrics = json.loads((output / "evaluation.json").read_text())
-    assert metrics["map"] == "figure-eight-bridge" and metrics["march_diagnostics"] is None
+    assert metrics["map"] == "figure-eight-bridge"
     from warptracer.playback import load_recording
     _, track, _ = load_recording(output / "evaluation.npz")
     assert isinstance(track, LayeredTrack)

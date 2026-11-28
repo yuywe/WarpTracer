@@ -23,7 +23,7 @@ def test_scan_resolution_and_report(tmp_path, beams):
 def test_navigation_benchmark_reports_controller_and_contacts(tmp_path):
     output = tmp_path / "navigation.json"
     main(["--device", "cpu", "--backend", "both", "--integrator", "both", "--envs", "3",
-          "--cases", "navigation", "--seconds", ".1", "--warmup-seconds", ".1",
+          "--cases", "navigation", "--track", "bridge", "--seconds", ".1", "--warmup-seconds", ".1",
           "--warmup-wall-seconds", "0", "--trials", "1", "--output", str(output)])
     report = json.loads(output.read_text())
     assert len(report["results"]) == 4

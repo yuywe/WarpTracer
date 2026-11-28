@@ -15,9 +15,7 @@ trial warms up for at least two real and two simulated seconds.
 | Preset | Comparison | Cars | Simulated seconds per trial | Output |
 | --- | --- | --- | ---: | --- |
 | `quick` (default) | Eager vs. graph; physics, LiDAR, recording | 1 | 10 | `outputs/quick.json` |
-| `navigation` | LiDAR baseline vs. live disparity control | 1, 64, 256 | 100 | `outputs/navigation.json` |
-| `oval` | Disparity navigation on the elevated loop | 1, 64, 256 | 100 | `outputs/oval-benchmark.json` |
-| `grid` | Mesh vs. EDT LiDAR during oval navigation | 1, 64, 256 | 100 | `outputs/grid.json` |
+| `navigation` | LiDAR baseline vs. live disparity control, on the bridge | 1, 64, 256 | 100 | `outputs/navigation.json` |
 | `batches` | Physics and LiDAR as car count increases | 1, 64, 256, 1024 | 100 | `outputs/batches.json` |
 | `fusion` | Fused vs. unfused physics; physics and LiDAR | 1 | 1000 | `outputs/fusion.json` |
 
@@ -26,10 +24,12 @@ other presets require CUDA and use graph replay. Select a GPU runtime in Colab. 
 a small CPU check use `uv run warptracer benchmark`; CPU timings do not measure GPU
 performance.
 
-Duration is **per car**. Batched cars have independent states and scans in copies
-of the same static enclosure. They do not interact. Physics/LiDAR/recording cases
-use scripted circle commands. Navigation consumes scans to choose controls, so
-its comparison includes both controller work and the changed trajectory.
+Duration is **per car**. Batched cars have independent states and scans on copies
+of the same static track. They do not interact. `quick`, `batches` and `fusion`
+drive scripted circle commands in an 8 m room. `navigation` runs on the bridge
+figure eight, where the disparity controller laps; its LiDAR baseline drives the
+scripted circle there. Navigation consumes scans to choose controls, so its
+comparison includes both controller work and the changed trajectory.
 These benchmarks contain no learning, policy inference, rewards or auto-resets.
 For the complete training workflow, see [PPO](ppo.md).
 
@@ -72,9 +72,7 @@ uv run warptracer benchmark navigation --envs 1
 | `--lidar-beams 1080` | Dense scan comparison |
 | `--substeps 6` | 40 Hz control and sensing; recording also needs `--record-hz 20` or `40` |
 | `--output outputs/my-run.json` | Save to a different path |
-| `--track oval` | Use the elevated loop in a custom workload |
-| `--lidar-backend grid` | EDT ray marching on the oval; `both` runs each backend |
-| `--grid-cell-size .02` | Change grid resolution in meters |
+| `--track bridge` | Run a custom workload on the bridge; `--cases navigation` requires it |
 
 Use `uv run warptracer benchmark --help` for all options.
 
@@ -90,9 +88,7 @@ Every fused or graph variant is compared against unfused eager execution before
 timing. Validation checks all cars' poses, velocities, controls, motion states,
 contact counts, scans and clocks; navigation also checks filtered scans and goals.
 Separate tests compare batch entries against independent single-car runs,
-including selected entries of a 4,096-car navigation batch. Parity uses the same
-LiDAR backend on both sides; mesh/grid differences are tested separately at
-identical poses and are not exact.
+including selected entries of a 4,096-car navigation batch on the bridge.
 
 Warmup submits full-trial chunks and checks both duration minima between chunks,
 so it can overshoot by one chunk. The report records the actual warmup.
@@ -105,8 +101,7 @@ from warptracer.execution import TransitionRunner
 from warptracer.lidar import LidarConfig
 from warptracer.simulation import Simulation
 
-sim = Simulation(scenario="drive", device="cuda:0", num_envs=64,
-                 lidar=LidarConfig(frequency=40))
+sim = Simulation(device="cuda:0", num_envs=64, lidar=LidarConfig(frequency=40))  # the flat test room
 runner = TransitionRunner(sim, backend="graph", integrator="fused", substeps=6)
 commands = np.zeros((64, 4), dtype=np.float32)
 commands[:, 2] = np.linspace(-.2, .2, 64)

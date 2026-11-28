@@ -41,9 +41,8 @@ def test_png_import_coordinates_scale_route_and_checkpoint(png_map, tmp_path):
     rebuilt = restore_track(state)
     assert track_state(rebuilt) == state
     np.testing.assert_array_equal(track.clearance, rebuilt.clearance)
-    field = rebuilt.distance_field()
-    np.testing.assert_array_equal(field.walls[2:-2, 2:-2], ~free)
-    assert field.origin == pytest.approx((-3.075, 3.925))
+    for original, restored in zip(track.mesh(), rebuilt.mesh()):
+        np.testing.assert_array_equal(original, restored)
 
 
 def test_preview_and_reverse_route(png_map, tmp_path):
@@ -132,21 +131,19 @@ def test_png_lidar_hits_image_wall_in_world_coordinates(png_map, device):
     from warptracer.lidar import LidarConfig, MountedLidar
     from warptracer.lean import LeanState
     track = load_map(png_map[0])
-    scanner = MountedLidar(track, Vehicle(), LidarConfig(backend="grid", beams=1,
-                           mount_position=(0, 0, .2)), device)
+    scanner = MountedLidar(track, Vehicle(), LidarConfig(beams=1, mount_position=(0, 0, .2)), device)
     state = LeanState(device)
     state.body_q.assign(np.array([[-1., 5.5, .1, 0, 0, 0, 1]], np.float32))
     scanner.update(state, 0)
     _, ranges, valid = scanner.snapshot()
     assert valid[0] and ranges[0] == pytest.approx(9.5, abs=.015)
-    assert scanner.diagnostics()["iteration_limit_events"] == 0
 
 
 @pytest.mark.parametrize("device", DEVICES)
 def test_map_footprint_collision_and_fused_substep_parity(png_map, device):
     from warptracer.simulation import Simulation
     track = load_map(png_map[0])
-    a, b = [Simulation(track=track, scenario="drive", device=device) for _ in range(2)]
+    a, b = [Simulation(track=track, device=device) for _ in range(2)]
     for sim in (a, b):
         sim.set_action(throttle=1, steering=.1)
     a._integrate(4)
@@ -168,7 +165,7 @@ def test_swept_collision_catches_thin_wall_between_safe_endpoints(png_map):
     np.savetxt(config.parent / "route.csv", [[-2, 6], [-1, 6], [-1, 9], [-2, 9]], delimiter=",")
     settings = json.loads(config.read_text()); settings["centerline"] = "route.csv"
     config.write_text(json.dumps(settings))
-    sim = Simulation(track=load_map(config), scenario="drive", device="cpu")
+    sim = Simulation(track=load_map(config), device="cpu")
     initial = np.array([[2., 5.5, .1, 0, 0, 0, 1]], np.float32)
     sim.state.body_q.assign(initial)
     # Deliberately beyond supported racing speeds: a one-substep jump across
@@ -306,7 +303,7 @@ def test_disparity_laps_a_png_ring_clear_of_its_collision_circle(tmp_path, devic
     from warptracer.lidar import LidarConfig
     from warptracer.simulation import Simulation
     track = load_map(_ring_map(tmp_path))
-    sim = Simulation(track=track, scenario="drive", device=device, lidar=LidarConfig(frequency=60, backend="grid"))
+    sim = Simulation(track=track, device=device, lidar=LidarConfig(frequency=60))
     runner = TransitionRunner(sim, controller="disparity", integrator="fused", substeps=sim.lidar_stride)
     trajectory = sim.run(20.0, 30, runner=runner)
     assert trajectory.metadata["wall_contact_substeps"] == 0
@@ -319,6 +316,5 @@ def test_demo_map_option_records_png_track(tmp_path):
     main(["demo", "--map", str(config.with_suffix(".png")), "--seconds", ".2", "--output", str(tmp_path / "out")])
     metadata = json.loads((tmp_path / "out/ring.json").read_text())
     assert (tmp_path / "out/ring.npz").exists() and "lap_progress" in metadata
-    for argv in (["demo", "oval", "--map", str(config)], ["demo", "--map", str(config), "--lidar-backend", "mesh"]):
-        with pytest.raises(SystemExit):
-            main(argv)
+    with pytest.raises(SystemExit):
+        main(["demo", "--map", str(tmp_path / "missing.json")])

@@ -10,14 +10,13 @@ import warp as wp
 
 from .ppo import PPO, PPOConfig, ActorCritic
 from .rl_env import RacingEnv, EpisodeConfig
-from .terrain import OvalTrack
 from .layers import figure_eight_bridge
 from .maps import load_map, restore_track, track_state
 
 
 PRESETS = {
     "smoke": dict(device="cpu", updates=3, envs=8, rollout=32, hidden=64),
-    "oval": dict(device="cuda:0", updates=300, envs=1024, rollout=64, hidden=128),
+    "gpu": dict(device="cuda:0", updates=300, envs=1024, rollout=64, hidden=128),
     "large": dict(device="cuda:0", updates=300, envs=4096, rollout=32, hidden=128),
 }
 
@@ -53,18 +52,16 @@ def _rewind_log(path, iteration):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="PPO on an oval, PNG or bridge track; presets choose training settings")
-    parser.add_argument("preset", choices=PRESETS, nargs="?", default="oval")
+    parser = argparse.ArgumentParser(description="PPO on the bridge figure eight or a map; presets choose training settings")
+    parser.add_argument("preset", choices=PRESETS, nargs="?", default="gpu")
     parser.add_argument("--device", help="CPU or CUDA device override")
     parser.add_argument("--updates", type=int, help="Additional PPO updates for this run")
     parser.add_argument("--envs", type=int, help="Override batch size")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--output", type=Path, default=Path("outputs/ppo"))
     parser.add_argument("--resume", type=Path)
-    track_choice = parser.add_mutually_exclusive_group()
-    track_choice.add_argument("--map", type=Path, help="PNG map JSON, or PNG with a same-stem JSON sidecar")
-    track_choice.add_argument("--bridge", action="store_true",
-                              help="Two-layer figure eight that crosses over itself (see docs/layers.md)")
+    parser.add_argument("--map", type=Path, help="PNG map JSON, PNG with a same-stem JSON sidecar, or a layered "
+                        "Cartographer map's <prefix>_layers.json; default: the bridge figure eight (docs/layers.md)")
     args = parser.parse_args(argv)
     chosen = PRESETS[args.preset]
     device = args.device or chosen["device"]
@@ -88,11 +85,10 @@ def main(argv=None):
         if args.envs is not None and args.envs != episode.num_envs:
             parser.error("Resuming requires the checkpoint environment count")
     try:
-        chosen_track = (load_map(args.map) if args.map else figure_eight_bridge() if args.bridge
-                        else OvalTrack())
+        chosen_track = load_map(args.map) if args.map else figure_eight_bridge()
         track = restore_track(state["environment"]["track"]) if state else chosen_track
-        if state and (args.map or args.bridge) and track_state(chosen_track) != state["environment"]["track"]:
-            parser.error("Resume uses the saved track; --map/--bridge must match that checkpoint")
+        if state and args.map and track_state(chosen_track) != state["environment"]["track"]:
+            parser.error("Resume uses the saved track; --map must match that checkpoint")
     except (ValueError, OSError, KeyError) as error:
         parser.error(str(error))
     env = RacingEnv(episode, device=device, track=track)
@@ -102,7 +98,7 @@ def main(argv=None):
     args.output.mkdir(parents=True, exist_ok=True)
     checkpoint = args.output / "checkpoint.pt"
     settings = {"preset": args.preset, "device": device, "episode": asdict(episode), "ppo": asdict(config),
-                "map": getattr(track, "name", "oval"),
+                "map": track.name,
                 "map_source": str(args.map) if args.map else None,
                 "additional_updates": updates, "starting_iteration": trainer.iteration,
                 "resumed_from": str(args.resume) if args.resume else None}
@@ -195,14 +191,10 @@ def evaluate(argv=None):
                 record((frame+1)/60)
             if reason:
                 break
-    diagnostics = env.sim.lidar.diagnostics()  # None for mesh LiDAR, which cannot exhaust rays
-    if diagnostics and diagnostics["iteration_limit_events"]:
-        raise RuntimeError(f"Evaluation exhausted LiDAR rays: {diagnostics}")
     metrics = {"checkpoint": str(args.checkpoint), "training_iteration": state["iteration"],
-               "map": getattr(env.track, "name", "oval"),
+               "map": env.track.name,
                "return": total_return, "lap_progress": progress, "successful_lap": bool(lap_times),
-               "completed_laps": len(lap_times), "lap_times": lap_times, "termination_reason": reason, "transitions": frame+1, "simulated_seconds": (frame+1)/60,
-               "march_diagnostics": diagnostics}
+               "completed_laps": len(lap_times), "lap_times": lap_times, "termination_reason": reason, "transitions": frame+1, "simulated_seconds": (frame+1)/60}
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.with_suffix(".json").write_text(json.dumps(metrics, indent=2) + "\n")
     if poses:

@@ -6,10 +6,9 @@ import numpy as np
 import warp as wp
 
 from .scene import Track, Vehicle
-from .terrain import OvalTrack
 from .maps import MapTrack, track_state
 from .layers import LayeredTrack, SEAM_TOLERANCE
-from .driving import DRIVING_SCENARIOS, DriveConfig, scripted_driver, write_command
+from .driving import DriveConfig, write_command
 from .lidar import LidarRecording, MountedLidar
 from .lean import LeanState, bicycle_params, integrate_bicycle
 
@@ -25,30 +24,22 @@ class Trajectory:
 
 
 class Simulation:
-    def __init__(self, track=None, vehicle=None, scenario="drive", device=None, physics_hz=240, drive=None, lidar=None, num_envs=1):
+    def __init__(self, track=None, vehicle=None, device=None, physics_hz=240, drive=None, lidar=None, num_envs=1):
+        """track: a PNG MapTrack, a LayeredTrack, or by default a flat walled room (scene.Track)."""
         if not isinstance(physics_hz, int) or physics_hz < 120:
             raise ValueError("physics_hz must be an integer >= 120")
         if lidar is not None and physics_hz % lidar.frequency:
             raise ValueError("LiDAR frequency must divide physics_hz")
-        if scenario not in DRIVING_SCENARIOS:
-            raise ValueError(f"scenario must be one of {DRIVING_SCENARIOS}")
         if not isinstance(num_envs, int) or num_envs < 1:
             raise ValueError("num_envs must be a positive integer")
         self.num_envs = num_envs
-        self.track = track or (Track(length=8, width=8) if scenario == "circle" else Track(length=12, width=6))
+        self.track = track or Track(length=12, width=6)
         self.vehicle = vehicle or Vehicle()
         self.drive = drive or DriveConfig()
-        self.oval = isinstance(self.track, OvalTrack)
         self.png_map = isinstance(self.track, MapTrack)
         self.layered = isinstance(self.track, LayeredTrack)
-        self.road_parameters = (wp.vec4(self.track.lane_width, self.track.elevation,
-                                       self.track.frequency, self.drive.ride_height(self.vehicle))
-                                if self.oval else wp.vec4())
-        self.wall_padding = (self.track.length / 2 * (1 - np.cos(np.pi / self.track.segments))
-                             + self.vehicle.height * self.track.elevation * self.track.frequency / 4
-                             if self.oval else 0.0)
         self.drive.validate_vehicle(self.vehicle)
-        self.scenario, self.physics_hz = scenario, physics_hz
+        self.physics_hz = physics_hz
         self.dt = 1.0 / physics_hz
         self.params = bicycle_params(self.vehicle, self.drive, self.dt)
         wp.init()
@@ -56,23 +47,8 @@ class Simulation:
         if min(self.track.length, self.track.width) <= np.hypot(self.vehicle.length, self.vehicle.width):
             raise ValueError("Enclosure must accommodate the car at all headings")
         self.state = LeanState(self.device, num_envs)
-        x = -self.track.length / 3 if scenario in ("accelerate-brake", "s-turn") else 0.0
-        y = -min(1.3, self.track.width / 4) if scenario == "circle" else 0.0
-        # Keep the full chassis inside small enclosures, with clearance so
-        # the first stationary step does not count as a wall contact.
-        limit_x = (self.track.length - self.vehicle.length) / 2
-        limit_y = (self.track.width - self.vehicle.width) / 2
-        x = float(np.clip(x, -0.99 * limit_x, 0.99 * limit_x))
-        y = float(np.clip(y, -0.99 * limit_y, 0.99 * limit_y))
-        self.initial_pose = np.array([[x, y, self.drive.ride_height(self.vehicle), 0, 0, 0, 1]], dtype=np.float32)
-        if self.oval:
-            padding = self.wall_padding
-            radius = np.hypot(self.vehicle.length, self.vehicle.width) / 2 + padding
-            a, b = self.track.length / 2, self.track.width / 2
-            ia, ib = self.track.inner_axes
-            if radius * (a / b + ia / ib) >= self.track.lane_width:
-                raise ValueError("Oval lane must accommodate the car's conservative footprint")
-            self.initial_pose = self.track.pose(-np.pi / 2, self.drive.ride_height(self.vehicle))[None]
+        # The room starts the car at its center, facing +X.
+        self.initial_pose = np.array([[0, 0, self.drive.ride_height(self.vehicle), 0, 0, 0, 1]], dtype=np.float32)
         if self.png_map:
             self.track.validate_vehicle(self.vehicle)
             self.initial_pose = self.track.path(self.drive.ride_height(self.vehicle))[:1]
@@ -116,7 +92,6 @@ class Simulation:
         self._uploaded_command = None
         self._upload_command()
         if self.lidar is not None:
-            self.lidar.reset_statistics()
             self.lidar.update(self.state, 0.0)
 
     def set_action(self, throttle=0.0, brake=0.0, steering=0.0):
@@ -180,8 +155,7 @@ class Simulation:
                                                wp.vec2(*self.track.origin), self.track.resolution,
                                                self.drive.ride_height(self.vehicle), SEAM_TOLERANCE, self.params]
         else:
-            kernel, track = integrate_bicycle, [self.params, self.track.length, self.track.width, int(self.oval),
-                                                self.road_parameters, self.wall_padding]
+            kernel, track = integrate_bicycle, [self.params, self.track.length, self.track.width]
         wp.launch(kernel, dim=self.num_envs, inputs=state + track + [substeps], device=self.device)
 
     def step(self):
@@ -197,7 +171,10 @@ class Simulation:
         return q.copy(), qd.copy()
 
     def run(self, duration=4.0, record_fps=30, record=True, controller=None, runner=None):
-        """Record from reset using a callback per physics step or a TransitionRunner."""
+        """Record from reset using a callback per physics step or a TransitionRunner.
+
+        Without either, the car stays neutral: reset clears any earlier command.
+        """
         if self.num_envs != 1:
             raise ValueError("Recorded run() supports one car; use TransitionRunner for batches")
         if not np.isfinite(duration) or duration <= 0:
@@ -223,7 +200,6 @@ class Simulation:
         wp.synchronize_device(self.device)
         reset()
         poses, velocities, actions = [], [], []
-        controller = controller or scripted_driver
         times = []
         scan_times, scan_poses, scan_ranges, scan_valid = [], [], [], []
 
@@ -246,7 +222,7 @@ class Simulation:
         sample_lidar()
         start = time.perf_counter()
         for i in range(step_size, total_steps + 1, step_size):
-            if runner is None:
+            if controller is not None:
                 controller(self, self.steps * self.dt)
             advance()
             if record and self.lidar is not None and i % self.lidar_stride == 0:
@@ -267,16 +243,15 @@ class Simulation:
         if not np.isfinite(poses).all() or not np.isfinite(velocities).all():
             raise RuntimeError("Simulation produced non-finite state")
         metadata = {
-            "scenario": self.scenario, "device": str(self.device),
+            "device": str(self.device),
             "physics_hz": self.physics_hz, "record_fps": record_fps if record else 0,
             "simulated_seconds": total_steps * self.dt, "elapsed_seconds": elapsed,
             "steps_per_second": total_steps / elapsed,
             "timing_includes_pose_recording": record,
             "track": track_state(self.track), "vehicle": asdict(self.vehicle),
-            "track_kind": "png" if self.png_map else "layered" if self.layered else ("oval" if self.oval else "room"),
+            "track_kind": "png" if self.png_map else "layered" if self.layered else "room",
             "drive": asdict(self.drive),
             "lidar": ({**asdict(self.lidar.config), "mount_position": self.lidar.mount_position,
-                       "algorithm": self.lidar.algorithm, "march_diagnostics": self.lidar.diagnostics(),
                        "frame": "X forward, Y left, Z up", "pose_layout": "x,y,z,qx,qy,qz,qw",
                        "invalid_range": self.lidar.config.far,
                        "self_vehicle_excluded": True} if self.lidar is not None else None),

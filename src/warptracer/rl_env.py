@@ -5,7 +5,6 @@ retaining them across step(). CUDA work follows the current PyTorch stream.
 """
 from contextlib import contextmanager
 from dataclasses import dataclass, asdict
-from functools import lru_cache
 
 import numpy as np
 import torch
@@ -13,21 +12,11 @@ import warp as wp
 
 from .lidar import LidarConfig
 from .simulation import Simulation
-from .terrain import OvalTrack, road_rotation, road_gradient
-from .maps import MapTrack, track_state
-from .layers import LayeredTrack
+from .maps import track_state
+from .layers import LayeredTrack, figure_eight_bridge
 from .map_kernels import route_projection
 
 wp.set_module_options({"enable_backward": False})
-
-
-@lru_cache(maxsize=8)
-def _centerline_path(track, ride_height):
-    """Shared host preprocessing; upload one compact loop, never frames x cars."""
-    poses = np.array([track.pose(a, ride_height) for a in
-                      np.linspace(-np.pi / 2, 3 * np.pi / 2, 4096, endpoint=False)])
-    poses.flags.writeable = False
-    return poses
 
 
 @dataclass(frozen=True)
@@ -83,8 +72,7 @@ def _score(poses: wp.array(dtype=wp.transform), motion: wp.array(dtype=wp.vec4),
            reason: wp.array(dtype=int), finished_return: wp.array(dtype=float),
            finished_length: wp.array(dtype=int), finished_laps: wp.array(dtype=float),
            laps: wp.array(dtype=int), lap_completed: wp.array(dtype=int),
-           route_arc: wp.array(dtype=wp.vec2), route_index: wp.array(dtype=int), route_mode: int, route_length: float,
-           a: float, b: float, ia: float, ib: float, oa: float, ob: float,
+           route_arc: wp.array(dtype=wp.vec2), route_index: wp.array(dtype=int), route_length: float,
            max_steps: int, stall_steps: int, progress_scale: float,
            collision_penalty: float, lap_bonus: float, time_penalty: float):
     i = wp.tid()
@@ -99,27 +87,20 @@ def _score(poses: wp.array(dtype=wp.transform), motion: wp.array(dtype=wp.vec4),
         poses[i] = path[i % path.shape[0]]
         motion[i] = wp.vec4()
         p = wp.transform_get_translation(poses[i])
-    angle = wp.atan2(p[1] / b, p[0] / a)
-    if route_mode != 0:
-        route_s, nearest = route_projection(p, path, route_arc, route_index[i])
-        angle = 2.0 * wp.pi * route_s / route_length
-        route_index[i] = nearest
+    # Progress is an angle: arc length along the route, 2 pi per lap.
+    route_s, nearest = route_projection(p, path, route_arc, route_index[i])
+    angle = 2.0 * wp.pi * route_s / route_length
+    route_index[i] = nearest
     delta = wp.atan2(wp.sin(angle - previous[i]), wp.cos(angle - previous[i]))
     if not finite:
         delta = 0.0
     previous[i] = angle
     progress[i] += delta
-    # Continuous signed local arc progress; no waypoint-quantization reward.
-    metric = wp.sqrt(a * a * wp.sin(angle) ** 2.0 + b * b * wp.cos(angle) ** 2.0)
-    if route_mode != 0:
-        metric = route_length / (2.0 * wp.pi)
-    distance = delta * metric
+    # Continuous signed arc progress in meters; no waypoint-quantization reward.
+    distance = delta * route_length / (2.0 * wp.pi)
     lengths[i] += 1
     stalls[i] = 0 if wp.abs(m[0]) > .05 else stalls[i] + 1
-    outer = p[0] * p[0] / (oa * oa) + p[1] * p[1] / (ob * ob)
-    inner = p[0] * p[0] / (ia * ia) + p[1] * p[1] / (ib * ib)
-    off_track = route_mode == 0 and (outer > 1.001 or inner < .999)
-    failure = not finite or contacts[i] > 0 or off_track or stalls[i] >= stall_steps
+    failure = not finite or contacts[i] > 0 or stalls[i] >= stall_steps
     # Laps pay once each: re-crossing a line after rolling back earns nothing new.
     lap = progress[i] >= 2.0 * wp.pi * float(laps[i] + 1) and not failure
     timeout = lengths[i] >= max_steps and not failure
@@ -135,7 +116,7 @@ def _score(poses: wp.array(dtype=wp.transform), motion: wp.array(dtype=wp.vec4),
     terminated[i] = int(failure)
     truncated[i] = int(timeout)
     done[i] = int(failure or timeout)
-    # 1 collision/off-track, 3 time limit, 4 stall, 5 nonfinite state. Laps do
+    # 1 collision, 3 time limit, 4 stall, 5 nonfinite state. Laps do
     # not end episodes, so 2 is unused and any nonzero code means the episode ended.
     code = int(0)
     if failure:
@@ -167,32 +148,25 @@ def _respawn(active: wp.array(dtype=int), path: wp.array(dtype=wp.transform),
              lengths: wp.array(dtype=int), stalls: wp.array(dtype=int), episode_return: wp.array(dtype=float),
              episodes: wp.array(dtype=int), laps: wp.array(dtype=int),
              route_arc: wp.array(dtype=wp.vec2), route_index: wp.array(dtype=int),
-             route_mode: int, route_length: float, seed: int, a: float, b: float,
-             elevation: float, frequency: float, start_speed: float,
+             route_length: float, seed: int, start_speed: float,
              layered: int, route_layers: wp.array(dtype=int), layers: wp.array(dtype=int)):
     i = wp.tid()
     if active[i] != 0:
         # Each car owns its RNG sequence. Another car's reset cannot perturb it.
         rng = wp.rand_init(seed ^ episodes[i], i)
         index = wp.min(int(wp.randf(rng) * float(path.shape[0])), path.shape[0] - 1)
-        pose = path[index]
-        p = wp.transform_get_translation(pose)
-        forward = wp.quat_rotate(wp.transform_get_rotation(pose), wp.vec3(1.0, 0.0, 0.0))
+        p = wp.transform_get_translation(path[index])
         noise = .1 * (2.0 * wp.randf(rng) - 1.0)
-        heading = wp.atan2(forward[1], forward[0]) + noise
-        pose = wp.transform(p, road_rotation(heading, road_gradient(p[0], elevation, frequency)))
+        # Path poses are already tilted to their surface (ramps included): yaw
+        # about the surface normal, and start on the sample's layer.
+        rotation = wp.transform_get_rotation(path[index]) * wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), noise)
+        forward = wp.quat_rotate(rotation, wp.vec3(1.0, 0.0, 0.0))
+        heading = wp.atan2(forward[1], forward[0])
+        slope = forward[2] / wp.length(wp.vec2(forward[0], forward[1]))
+        pose = wp.transform(p, rotation)
         velocity = wp.spatial_vector(wp.vec3(start_speed * wp.cos(heading), start_speed * wp.sin(heading),
-            start_speed * wp.cos(heading) * road_gradient(p[0], elevation, frequency)), wp.vec3())
+                                             start_speed * slope), wp.vec3())
         if layered != 0:
-            # Path poses are already tilted to their layer's surface (ramps
-            # included): yaw about the surface normal and start on that layer.
-            rotation = wp.transform_get_rotation(path[index]) * wp.quat_from_axis_angle(wp.vec3(0.0, 0.0, 1.0), noise)
-            forward = wp.quat_rotate(rotation, wp.vec3(1.0, 0.0, 0.0))
-            heading = wp.atan2(forward[1], forward[0])
-            slope = forward[2] / wp.length(wp.vec2(forward[0], forward[1]))
-            pose = wp.transform(p, rotation)
-            velocity = wp.spatial_vector(wp.vec3(start_speed * wp.cos(heading), start_speed * wp.sin(heading),
-                                                 start_speed * slope), wp.vec3())
             layers[i] = route_layers[index]
         poses[i] = pose
         velocities[i] = velocity
@@ -201,10 +175,8 @@ def _respawn(active: wp.array(dtype=int), path: wp.array(dtype=wp.transform),
         commands[i] = wp.vec4(0.0, 0.0, 0.0, -1.0)
         contacts[i] = 0
         collision[i] = 0
-        previous[i] = wp.atan2(p[1] / b, p[0] / a)
-        if route_mode != 0:
-            previous[i] = 2.0 * wp.pi * route_arc[index][0] / route_length
-            route_index[i] = index
+        previous[i] = 2.0 * wp.pi * route_arc[index][0] / route_length
+        route_index[i] = index
         progress[i] = 0.0
         laps[i] = 0
         lengths[i] = 0
@@ -217,8 +189,7 @@ def _respawn(active: wp.array(dtype=int), path: wp.array(dtype=wp.transform),
 def _observations(ranges: wp.array2d(dtype=float), valid: wp.array2d(dtype=int),
                   poses: wp.array(dtype=wp.transform), motion: wp.array(dtype=wp.vec4),
                   controls: wp.array(dtype=wp.vec3), observations: wp.array2d(dtype=float),
-                  beams: int, lidar_scale: float, speed_scale: float, steering_max: float,
-                  elevation: float, frequency: float, layered: int):
+                  beams: int, lidar_scale: float, speed_scale: float, steering_max: float):
     i, j = wp.tid()
     value = float(1.0)
     if j < beams:
@@ -235,19 +206,12 @@ def _observations(ranges: wp.array2d(dtype=float), valid: wp.array2d(dtype=int),
         elif k == 3:
             value = controls[i][2] / steering_max
         elif k >= 4:
-            p = wp.transform_get_translation(poses[i])
-            grade = road_gradient(p[0], elevation, frequency)
-            value = grade * wp.cos(m[3]) / .2
+            # Surface slope along the chassis' forward (k=4) and left (k=5) axes.
+            axis = wp.vec3(1.0, 0.0, 0.0)
             if k == 5:
-                value = -grade * wp.sin(m[3]) / .2
-            if layered != 0:
-                # Same features from the chassis frame: surface slope along its
-                # forward (k=4) and left (k=5) axes.
-                axis = wp.vec3(1.0, 0.0, 0.0)
-                if k == 5:
-                    axis = wp.vec3(0.0, 1.0, 0.0)
-                d = wp.quat_rotate(wp.transform_get_rotation(poses[i]), axis)
-                value = d[2] / wp.max(wp.length(wp.vec2(d[0], d[1])), 1.0e-6) / .2
+                axis = wp.vec3(0.0, 1.0, 0.0)
+            d = wp.quat_rotate(wp.transform_get_rotation(poses[i]), axis)
+            value = d[2] / wp.max(wp.length(wp.vec2(d[0], d[1])), 1.0e-6) / .2
         value = wp.clamp(value, -5.0, 5.0)
     if not wp.isfinite(value):
         value = 0.0
@@ -265,14 +229,10 @@ class RacingEnv:
     """
     def __init__(self, config=None, *, device=None, track=None, backend="graph", auto_reset=True):
         self.config = config or EpisodeConfig()
-        self.track = track or OvalTrack()
-        # PNG maps and layered tracks score progress along their route; the oval
-        # uses its analytic ellipse. Layered decks overhang, so they need mesh LiDAR.
+        # A PNG map or a layered track; progress is scored along its route.
+        self.track = track or figure_eight_bridge()
         self.layered = isinstance(self.track, LayeredTrack)
-        self.route_mode = isinstance(self.track, MapTrack) or self.layered
-        self.route_length = self.track.route_length if self.route_mode else 1.0
-        self.axes = ((1., 1., 1., 1., 1., 1.) if self.route_mode else
-                     (*self.track.center_axes, *self.track.inner_axes, self.track.length/2, self.track.width/2))
+        self.route_length = self.track.route_length
         if backend not in ("graph", "eager"):
             raise ValueError("backend must be graph or eager")
         if type(auto_reset) is not bool:
@@ -287,14 +247,11 @@ class RacingEnv:
         self.graph = None
         self._capture_stream = None
         with self._scope():
-            self.sim = Simulation(track=self.track, scenario="drive", device=self.device,
-                                  num_envs=self.num_envs,
-                                  lidar=LidarConfig(backend="mesh" if self.layered else "grid", frequency=60))
-            height = self.sim.drive.ride_height(self.sim.vehicle)
-            path = self.track.path(height) if self.route_mode else _centerline_path(self.track, height)
+            self.sim = Simulation(track=self.track, device=self.device, num_envs=self.num_envs,
+                                  lidar=LidarConfig(frequency=60))
+            path = self.track.path(self.sim.drive.ride_height(self.sim.vehicle))
             self.path = wp.array(path, dtype=wp.transform, device=self.device)
-            arc = (np.column_stack((self.track.arc, self.track.segment_lengths)) if self.route_mode
-                   else np.zeros((1, 2), np.float32))
+            arc = np.column_stack((self.track.arc, self.track.segment_lengths))
             self.route_arc = wp.array(arc, dtype=wp.vec2, device=self.device)
             self.route_index = wp.zeros(self.num_envs, dtype=int, device=self.device)
             # Placeholders keep one respawn kernel signature for unlayered tracks.
@@ -361,8 +318,7 @@ class RacingEnv:
             s.state.body_q, s.state.body_qd,
             s.lean_motion, s.applied_controls, s.device_commands, s.wall_contact_substeps, s.collision,
             b["previous"], b["progress"], b["lengths"], b["stalls"], b["episode_return"], b["episodes"], b["laps"],
-            self.route_arc, self.route_index, int(self.route_mode), self.route_length,
-            c.seed, *self.axes[:2], self.track.elevation, self.track.frequency, c.start_speed,
+            self.route_arc, self.route_index, self.route_length, c.seed, c.start_speed,
             int(self.layered), self.route_layers, self.layers], device=self.device)
 
     def _observe(self, output):
@@ -370,8 +326,7 @@ class RacingEnv:
         scan = s.lidar.result
         wp.launch(_observations, dim=output.shape, inputs=[scan.values, scan.valid,
             s.state.body_q, s.lean_motion, s.applied_controls, output, 108, c.lidar_scale, c.max_speed,
-            s.drive.max_steering, self.track.elevation, self.track.frequency, int(self.layered)],
-            device=self.device)
+            s.drive.max_steering], device=self.device)
 
     def _operations(self):
         s, c, b = self.sim, self.config, self.buffers
@@ -382,19 +337,14 @@ class RacingEnv:
             b["previous"], b["progress"], b["lengths"], b["stalls"], b["episode_return"], b["reward"],
             b["terminated"], b["truncated"], b["done"], b["reason"], b["finished_return"],
             b["finished_length"], b["finished_laps"], b["laps"], b["lap_completed"], self.route_arc, self.route_index,
-            int(self.route_mode), self.route_length, *self.axes, c.max_steps, c.stall_steps,
+            self.route_length, c.max_steps, c.stall_steps,
             c.progress_scale, c.collision_penalty, c.lap_bonus, c.time_penalty], device=self.device)
         s.lidar.update(s.state, 0.0)
         self._observe(self.final_obs_w)
         if self.auto_reset:
             self._spawn(b["done"])
-            if self.layered:
-                # Mesh LiDAR rescans every car; survivors have not moved, so
-                # their ranges come out identical.
-                s.lidar.update(s.state, 0.0)
-            else:
-                # The second scan marches only respawned cars; surviving scans are kept.
-                s.lidar.update(s.state, 0.0, active=b["done"])
+            # Rescan every car; survivors have not moved, so their ranges come out identical.
+            s.lidar.update(s.state, 0.0)
         self._observe(self.obs_w)
 
     def reset(self):
@@ -404,7 +354,6 @@ class RacingEnv:
             self.actions_w.zero_()
             self.route_index.zero_()
             self._spawn(self.all_active)
-            self.sim.lidar.reset_statistics()
             self.sim.lidar.update(self.sim.state, 0.0)
             self._observe(self.obs_w)
             wp.copy(self.final_obs_w, self.obs_w)
@@ -428,9 +377,8 @@ class RacingEnv:
         arrays = {**self.buffers, "poses": self.sim.state.body_q, "velocities": self.sim.state.body_qd,
                   "motion": self.sim.lean_motion, "controls": self.sim.applied_controls,
                   "commands": self.sim.device_commands, "contacts": self.sim.wall_contact_substeps,
-                  "collision": self.sim.collision, "obs": self.obs_w, "final_obs": self.final_obs_w}
-        if self.route_mode:
-            arrays["route_index"] = self.route_index
+                  "collision": self.sim.collision, "obs": self.obs_w, "final_obs": self.final_obs_w,
+                  "route_index": self.route_index}
         if self.layered:
             arrays["layers"] = self.layers
         return {"config": asdict(self.config), "track": track_state(self.track), "steps": self.sim.steps,
@@ -461,6 +409,5 @@ class RacingEnv:
                         "commands": self.sim.device_commands, "contacts": self.sim.wall_contact_substeps,
                         "collision": self.sim.collision, "obs": self.obs_w, "final_obs": self.final_obs_w}[name]
                 wp.to_torch(target).copy_(tensor.to(self.torch_device))
-            self.sim.lidar.reset_statistics()
             self.sim.lidar.update(self.sim.state, 0.0)
         self.sim.steps = state["steps"]

@@ -1,8 +1,9 @@
-"""Reactive LiDAR navigation, with all scan processing on the simulation device.
+"""Reactive LiDAR navigation around a closed track, with all scan processing on the device.
 
 Disparities are extended toward their farther side by half the vehicle width
 plus a margin. See Nathan Otterness' 2019 disparity extender description.
-This prototype adds conservative braking and a side-clearance stop.
+This prototype steers toward the chosen ray at a bounded lookahead and adds
+conservative braking and a side-clearance stop.
 """
 from dataclasses import dataclass, asdict
 
@@ -11,7 +12,6 @@ import warp as wp
 
 # Model-free rollouts do not use environment adjoints.
 wp.set_module_options({"enable_backward": False})
-from .terrain import OvalTrack
 from .layers import LayeredTrack
 from .maps import MapTrack
 
@@ -72,10 +72,10 @@ def extend_disparities(ranges: wp.array2d(dtype=float), valid: wp.array2d(dtype=
 @wp.kernel
 def choose_command(ranges: wp.array2d(dtype=float), valid: wp.array2d(dtype=int),
                    filtered: wp.array2d(dtype=float), commands: wp.array(dtype=wp.vec4),
-                   goals: wp.array(dtype=wp.vec2), turns: wp.array(dtype=float), beams: int, first: float, increment: float,
+                   goals: wp.array(dtype=wp.vec2), beams: int, first: float, increment: float,
                    search: float, geometry_cap: float, max_speed: float, max_steering: float,
                    radius: float, half_length: float, mount_x: float, mount_y: float,
-                   stop_margin: float, braking: float, reaction_time: float, turn_clearance: float,
+                   stop_margin: float, braking: float, reaction_time: float,
                    wheelbase: float, lookahead: float):
     car = wp.tid()
     best_score = float(-1.0e10)
@@ -84,18 +84,12 @@ def choose_command(ranges: wp.array2d(dtype=float), valid: wp.array2d(dtype=int)
     clearance = geometry_cap
     left_clear = geometry_cap
     right_clear = geometry_cap
-    left_space = float(0.0)
-    right_space = float(0.0)
     returns = int(0)
     for ray in range(beams):
         a = first + float(ray) * increment
         returns += valid[car, ray]
-        # Target scoring is capped, but turn hysteresis needs actual geometry.
+        # Target scoring is capped, but stopping uses actual geometry.
         d = usable_range(ranges, valid, car, ray, geometry_cap)
-        if a > 0.5 and a < 1.57:
-            left_space += d
-        if a < -0.5 and a > -1.57:
-            right_space += d
         if wp.abs(a) <= search:
             candidate = filtered[car, ray]
             score = candidate - 0.1 * wp.abs(a)
@@ -114,33 +108,9 @@ def choose_command(ranges: wp.array2d(dtype=float), valid: wp.array2d(dtype=int)
                 left_clear = wp.min(left_clear, y)
             else:
                 right_clear = wp.min(right_clear, -y)
-    # Smooth room corners need not create disparities. Begin turning while
-    # there is still room for the steering-limited car's turning circle, and
-    # hold that direction until the forward corridor opens (hysteresis).
-    turn = turns[car]
-    if clearance > 1.5 * turn_clearance:
-        turn = 0.0
-    if clearance < turn_clearance and turn == 0.0:
-        turn = 1.0
-        if right_space > left_space:
-            turn = -1.0
-    if turn != 0.0:
-        # Select a real beam inside the search sector and recheck its filtered
-        # distance. Never retain the old target's clearance after an override.
-        nearest = float(1.0e10)
-        for ray in range(beams):
-            a = first + float(ray) * increment
-            error = wp.abs(a - turn * search)
-            if wp.abs(a) <= search and error < nearest:
-                nearest = error
-                angle = a
-                best_distance = filtered[car, ray]
-    turns[car] = turn
-    steering = angle
-    if lookahead > 0.0:
-        # Treat the chosen clear ray as a target at a bounded lookahead. This
-        # converts heading error to a bicycle steering angle on a narrow loop.
-        steering = wp.atan2(2.0 * wheelbase * wp.sin(angle), wp.max(.1, wp.min(best_distance, lookahead)))
+    # Treat the chosen clear ray as a target at a bounded lookahead. This
+    # converts heading error to a bicycle steering angle on a narrow loop.
+    steering = wp.atan2(2.0 * wheelbase * wp.sin(angle), wp.max(.1, wp.min(best_distance, lookahead)))
     steering = wp.clamp(steering, -max_steering, max_steering)
     available = wp.max(0.0, clearance - stop_margin)
     target_clearance = best_distance + mount_x * wp.cos(angle) + mount_y * wp.sin(angle) - half_length
@@ -168,6 +138,8 @@ class DisparityController:
         self.config = config or DisparityConfig()
         if sim.lidar is None:
             raise ValueError("Disparity control requires a driving car with LiDAR")
+        if not isinstance(sim.track, (MapTrack, LayeredTrack)):
+            raise ValueError("Disparity control drives closed tracks: a PNG map or a layered track")
         lc = sim.lidar.config
         if lc.beams < 3 or not 180 <= lc.fov_degrees < 360 or lc.mount_rpy != (0.0, 0.0, 0.0):
             raise ValueError("Disparity control requires >=3 beams, 180 <= FOV < 360, and an unrotated mount")
@@ -181,10 +153,8 @@ class DisparityController:
             raise ValueError("Disparity search sector must contain at least one LiDAR beam")
         self.filtered = wp.empty((sim.num_envs, lc.beams), dtype=float, device=sim.device)
         self.goals = wp.empty(sim.num_envs, dtype=wp.vec2, device=sim.device)
-        self.turns = wp.zeros(sim.num_envs, dtype=float, device=sim.device)
 
     def reset(self):
-        self.turns.zero_()
         self.filtered.zero_()
         self.goals.zero_()
 
@@ -197,23 +167,16 @@ class DisparityController:
         body = np.hypot(sim.vehicle.length, sim.vehicle.width) / 2 if png_map else sim.vehicle.width / 2
         radius = body + cfg.safety_margin
         cap = min(cfg.range_cap, sim.lidar.config.far)
-        # Narrow closed roads skip the room corner latch and steer by lookahead.
-        loop = png_map or isinstance(sim.track, (OvalTrack, LayeredTrack))
         wp.launch(extend_disparities, dim=(sim.num_envs, beams), inputs=[
             ranges, valid, self.filtered, beams, self.increment, radius,
             cfg.disparity_threshold, cap], device=sim.device)
         wp.launch(choose_command, dim=sim.num_envs, inputs=[
-            ranges, valid, self.filtered, sim.device_commands, self.goals, self.turns,
+            ranges, valid, self.filtered, sim.device_commands, self.goals,
             beams, self.first, self.increment, np.deg2rad(cfg.search_degrees), sim.lidar.config.far,
             cfg.max_speed, sim.drive.max_steering, radius, sim.vehicle.length / 2,
             *sim.lidar.mount_position[:2], cfg.stop_margin,
             min(sim.drive.max_braking, sim.vehicle.friction * 9.81) * .5,
-            1.0 / sim.lidar.config.frequency,
-            (0.0 if loop else
-             2.0 * sim.drive.wheelbase / np.tan(sim.drive.max_steering) + sim.vehicle.length / 2 + cfg.stop_margin
-            + cfg.max_speed * (sim.drive.max_steering / sim.drive.steering_rate
-                               + 1.0 / sim.lidar.config.frequency)),
-            sim.drive.wheelbase, cfg.steering_lookahead if loop else 0.0], device=sim.device)
+            1.0 / sim.lidar.config.frequency, sim.drive.wheelbase, cfg.steering_lookahead], device=sim.device)
         sim.invalidate_command_cache()
 
     def __call__(self, sim, time):

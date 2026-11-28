@@ -1,7 +1,8 @@
 # Validation
 
-Point-in-time evidence; older entries may mention Newton, removed presets or
-removed flags, which existed when they ran.
+Point-in-time evidence; older entries may mention Newton, the oval track, grid
+(EDT) LiDAR, scripted scenarios, removed presets or removed flags, which existed
+when they ran.
 
 Checked on 2026-10-20 UTC with Linux x86-64, Python 3.12.14, Newton 1.6.0,
 Warp 1.17.0, Pyglet 2.1.19, and ImageIO/FFmpeg. SciPy is an explicit dependency for EDT
@@ -133,7 +134,7 @@ The unmodified published simulation previously achieved 5.38 million aggregate
 transitions/s on the user's Tesla T4 with 256 cars and 108-ray LiDAR at 60 Hz.
 That report used scripted commands; it is not a disparity-controller measurement.
 
-## Elevated oval
+## Elevated oval (removed 2026-11-26)
 
 `uv run warptracer demo oval` exported the 120-second replay with 7,201 scans,
 all valid. The car traveled about 130.5 m and completed 4.03 laps of angular
@@ -165,6 +166,54 @@ for 1 / 64 / 256 cars; corresponding batch rates were 6,490 / 5,816 / 3,592.
 Trial variation was under 2% and all printed unfused/eager parity checks passed.
 This pasted report validates that workload; it does not establish grid results
 or execution of every CUDA test.
+
+## Oval, grid LiDAR and scripted scenarios removed
+
+Checked on 2026-11-26, same machine as the slope gravity run below. The oval track
+(`terrain.py`), grid/EDT LiDAR (`distance_field.py`), the scripted
+`accelerate-brake`/`circle`/`s-turn` scenarios and the disparity controller's room
+corner rule were removed. PNG maps now scan a wall mesh. The `navigation` benchmark
+preset moved to the bridge, and the PPO preset `oval` became `gpu` with the bridge
+as the default track. Full suite: **202 passed, 1 skipped** (the CLI check that
+needs a host without CUDA), down from 258 passed; the removed tests covered only
+the oval, grid LiDAR, scripted scenarios and the corner rule. Room, disparity, RL,
+scaling and slope-gravity tests that used the oval now run on the bridge,
+including graph/fused parity and the 4,096-car batch-versus-single-car check.
+
+60-second disparity demos on cuda:0 after the change: the bridge drove 1.47 laps
+and `maps/wavy_ring.png` 1.85 laps, both with zero wall-contact substeps. That
+matches the earlier rates (2 bridge laps and 3.7 wavy_ring laps in 120 s).
+
+`train gpu --map maps/wavy_ring.png` for 8 updates, before (grid LiDAR) and after
+(mesh LiDAR), seed 0:
+
+| LiDAR | Rollout transitions/s | Training transitions/s | Reward, updates 5-8 | Ended episodes, updates 5-8 |
+| --- | --- | --- | --- | --- |
+| Grid | 644k-822k | 271k-305k | .0357 / .0464 / .0405 / .0578 | 8 / 90 / 360 / 314 |
+| Mesh | 504k-588k | 250k-271k | .0356 / .0461 / .0404 / .0570 | 7 / 91 / 354 / 310 |
+
+Learning matched update for update; mesh LiDAR costs about 25% of rollout speed
+and about 10% end to end on this map. Other applications, including a game, were
+running on the laptop during these runs, so the rates are indicative, not a
+benchmark. Oval checkpoints no longer load.
+
+## Layered tracks from Cartographer maps
+
+Checked on 2026-11-26, same machine. `scan_layers.py` imports race_stack's
+per-layer Cartographer maps (`<prefix>_layers.json`). Its four tests rebuild the
+bridge from maps and a path generated from the true track: heights within 2 cm
+along the lap, roads overlapping the true roads by more than 85% (intersection
+over union), seams on both layers, and a PPO smoke run.
+
+End to end, a WarpTracer bridge recording was replayed through race_stack's
+per-layer Cartographers with 2% odometry scale error and a 0.001 rad/s gyro bias,
+then imported. The rebuilt lap was 42.9 m (46.0 m true) and the bridge 0.79 m
+high (0.70 m true). The disparity controller drove two laps of it in 120 s with
+zero wall contacts. `train oval` (now `gpu`; 1,024 cars, 300 updates, seed 0)
+completed 1,680 laps over the last 20 updates, while 698 episodes ended.
+One deterministic 60-second evaluation drove 5 laps, the first in 11.77 s and then
+about 10.1 s each, and ended at the time limit; its MP4 was rendered and sampled.
+One seed, one map, one evaluation. The input was simulated, not the real car.
 
 ## Trimmed codebase
 
@@ -255,7 +304,7 @@ evaluation completed a lap in 11.35 s (681 transitions, return 234.9, peak
 4.8 m/s), passing under and over the deck. One seed and one evaluation episode,
 not a convergence study; the replay was not inspected in the viewer.
 
-## EDT distance-field LiDAR
+## EDT distance-field LiDAR (removed 2026-11-26)
 
 The old `heightfield.py` cell/tile traversal has been deleted. The `grid` backend
 now uses `distance_field.py`: one-time SciPy EDT preprocessing, normalized
@@ -458,15 +507,14 @@ warmup. New fused/batched native CUDA performance remains unmeasured here.
 
 Lean uses a planar dynamic bicycle with illustrative parameters, two
 friction-limited axle forces and an implicit lateral/yaw prediction. Height is
-fixed in the room; the oval and layered tracks constrain height/tilt to the road,
+fixed in the room and on PNG maps; layered tracks constrain height/tilt to the road,
 report vertical motion and apply gravity along the slope. Chassis-footprint checks
 stop velocity at walls. The force model does not simulate suspension, airborne
 motion, calibrated tire slip curves, wheel spin, or reverse throttle.
 
 LiDAR is instantaneous and noise-free. Mesh sensing uses the unchanged sensor
-package; the optional grid backend approximates the oval with height/occupancy
-arrays. The host vehicle is excluded. Mesh sensor geometry matches playback;
-the grid approximation can differ at rasterized boundaries.
+package on every track. The host vehicle is excluded. Sensor geometry matches
+playback.
 Independent environments now share static geometry and run in batches.
 Moving obstacles and scan distortion are not implemented. The PPO
 interface adds rewards, episode termination and individual automatic resets; it does not add car-to-car interactions or calibrated

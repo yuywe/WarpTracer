@@ -33,8 +33,7 @@ def integrate_map(poses: wp.array(dtype=wp.transform), motion: wp.array(dtype=wp
     count = int(0)
     radius = .5 * wp.sqrt(params.length * params.length + params.width * params.width)
     for _ in range(substeps):
-        next_pose, state, control, velocity, unused = bicycle_step(
-            pose, state, command, control, params, 0.0, 0.0, 2, wp.vec4(), 0.0)
+        next_pose, state, control, velocity = bicycle_step(pose, state, command, control, params)
         a, b = wp.transform_get_translation(pose), wp.transform_get_translation(next_pose)
         hit = 0
         if wp.isfinite(b[0]) and wp.isfinite(b[1]):

@@ -1,33 +1,26 @@
-"""Batched episodes, selective scans, wrapped progress and Torch stream ownership."""
+"""Batched episodes on the bridge figure eight, wrapped progress and Torch stream ownership."""
 import numpy as np
 import pytest
 
 torch = pytest.importorskip('torch')
 import warp as wp
 from warptracer.rl_env import EpisodeConfig, RacingEnv
-from warptracer.distance_field import GridScene, DistanceField
-from warptracer.lidar import LidarConfig
-from warptracer.terrain import OvalTrack
 
 DEVICES = ['cpu', pytest.param('cuda:0', marks=pytest.mark.skipif(
     not wp.is_cuda_available() or not torch.cuda.is_available(), reason='CUDA unavailable'))]
 
 
-@pytest.mark.parametrize('device', DEVICES)
-def test_selective_scan_preserves_survivor_ranges_and_statistics(device):
-    scene = GridScene(DistanceField.oval(OvalTrack()), device)
-    sensor = scene.sensor(LidarConfig().rays(), batch_size=3)
-    poses = np.array([OvalTrack().pose(a, .35) for a in (.2, .5, .9)])
-    sensor.scan(poses[:, :3])
-    old = sensor.values.numpy().copy()
-    counts = sensor.iteration_maxima.numpy().copy()
-    new_positions = poses[:, :3].copy(); new_positions[:, 0] += .1
-    sensor.origins.assign(new_positions)
-    sensor.scan_device(sensor.origins, sensor.rotations, wp.array([0, 1, 0], dtype=int, device=device))
-    new = sensor.values.numpy()
-    np.testing.assert_array_equal(old[[0, 2]], new[[0, 2]])
-    np.testing.assert_array_equal(counts[[0, 2]], sensor.iteration_maxima.numpy()[[0, 2]])
-    assert not np.array_equal(old[1], new[1])
+def place(env, index, offset=0., turn=0., speed=0.):
+    """Put car 0 on route sample `index`, `offset` m to its left, turned `turn` rad."""
+    pose = env.track.path(env.sim.drive.ride_height(env.sim.vehicle))[index].copy()
+    qx, qy, qz, qw = pose[3:]
+    heading = np.arctan2(2 * (qw * qz + qx * qy), 1 - 2 * (qy * qy + qz * qz))
+    pose[:2] += offset * np.array([-np.sin(heading), np.cos(heading)])
+    pose[3:] = 0, 0, np.sin((heading + turn) / 2), np.cos((heading + turn) / 2)
+    env.sim.state.body_q.assign(pose[None])
+    env.sim.lean_motion.assign(np.array([[speed, 0, 0, heading + turn]], np.float32))
+    env.layers.assign(np.array([env.track.route_layers[index]], np.int32))
+    env.route_index.assign(np.array([index], np.int32))
 
 
 @pytest.mark.parametrize('device', DEVICES)
@@ -48,8 +41,8 @@ def test_timeout_has_fresh_final_observation_and_only_resets_finished_car(device
 @pytest.mark.parametrize('device', DEVICES)
 def test_collision_is_terminal_and_penalized_even_if_timeout_coincides(device):
     env = RacingEnv(EpisodeConfig(num_envs=1, max_steps=1), device=device)
-    env.sim.state.body_q.assign(np.array([[7.98, 0, .35, 0, 0, 0, 1]], np.float32))
-    env.sim.lean_motion.assign(np.array([[1., 0., 0., 0.]], np.float32))
+    # On the flat ground straight, 0.7 m left of center, driving straight at the 1 m wall.
+    place(env, 0, offset=.7, turn=np.pi / 2, speed=5.)
     _, reward, term, trunc = env.step(torch.tensor([[0., 1.]], device=env.torch_device))
     assert term[0] == 1 and trunc[0] == 0 and env.tensors['reason'][0] == 1
     assert reward[0] == -env.config.collision_penalty
@@ -59,12 +52,11 @@ def test_collision_is_terminal_and_penalized_even_if_timeout_coincides(device):
 
 def test_progress_wraps_signed_and_lap_completion_continues_the_episode():
     env = RacingEnv(EpisodeConfig(num_envs=1, start_speed=0), device='cpu')
-    pose = env.track.pose(-np.pi+.01, env.sim.drive.ride_height(env.sim.vehicle))
-    env.sim.state.body_q.assign(pose[None])
-    env.sim.lean_motion.assign(np.array([[0,0,0, np.arctan2(-4., 0.)]], np.float32))
-    env.tensors['previous'][0] = np.pi-.01
+    # Standing at the route's start, just past the line from the previous lap's end.
+    place(env, 0)
+    env.tensors['previous'][0] = 2*np.pi-.01
     env.step(torch.zeros(1, 2))
-    assert env.tensors['progress'][0].item() == pytest.approx(.02, abs=1e-5)
+    assert env.tensors['progress'][0].item() == pytest.approx(.01, abs=1e-3)
     assert env.tensors['reward'][0] > 0
     env.tensors['progress'][0] = 2*np.pi+.01
     env.step(torch.zeros(1, 2))
@@ -192,4 +184,3 @@ def test_recording_mode_retains_terminal_pose_and_scan_without_respawn(device, b
     assert env.tensors['progress'][0] > 0
     assert np.linalg.norm(env.sim.state.body_q.numpy()[0, :3] - initial[0, :3]) < .02
     torch.testing.assert_close(env.observation, env.final_observation)
-    assert env.sim.lidar.diagnostics()['iteration_limit_events'] == 0
