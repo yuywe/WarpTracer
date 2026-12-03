@@ -13,7 +13,7 @@ from warptracer import playback
 from warptracer.lidar import LidarRecording
 from warptracer.scene import Track, Vehicle
 from warptracer.simulation import Trajectory
-from warptracer.terrain import OvalTrack
+from warptracer.layers import figure_eight_bridge
 from warptracer.maps import MapTrack
 
 
@@ -31,7 +31,7 @@ def map_track():
     return MapTrack(free, .05, (-2., -2.), route)
 
 
-@pytest.mark.parametrize("track", [Track(), OvalTrack(), map_track()])
+@pytest.mark.parametrize("track", [Track(), figure_eight_bridge(), map_track()])
 def test_recording_embeds_scene_and_scans_without_sidecars_or_pickle(tmp_path, track):
     source = recording()
     path = playback.save_recording(source, track, Vehicle(), tmp_path / "run")
@@ -139,7 +139,7 @@ def test_recording_and_training_import_do_not_import_graphics(tmp_path):
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="Warp OpenGL buffers require a working CUDA driver")
 def test_native_warp_offscreen_video(tmp_path):
-    path = playback.save_recording(recording(), OvalTrack(), Vehicle(), tmp_path / "native.npz")
+    path = playback.save_recording(recording(), figure_eight_bridge(), Vehicle(), tmp_path / "native.npz")
     subprocess.run([sys.executable, "-c", "from warptracer.cli import main; main()", "view", str(path), "--video"],
                    check=True, capture_output=True, text=True, timeout=120)
     assert path.with_suffix(".mp4").stat().st_size > 1000

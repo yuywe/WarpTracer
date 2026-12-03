@@ -9,7 +9,6 @@ import warp as wp
 
 from racesense3d import box, from_quads, lidar
 from racesense3d.core import Scene
-from .terrain import OvalTrack
 from .maps import MapTrack
 from .layers import LayeredTrack
 
@@ -27,14 +26,8 @@ class LidarConfig:
     # None places the sensor at REAL_CAR_MOUNT from the rear axle, at chassis-center height.
     mount_position: tuple | None = None
     mount_rpy: tuple = (0.0, 0.0, 0.0)
-    backend: str = "mesh"
-    grid_cell_size: float = 0.025
 
     def __post_init__(self):
-        if self.backend not in ("mesh", "grid"):
-            raise ValueError("LiDAR backend must be mesh or grid")
-        if not np.isfinite(self.grid_cell_size) or self.grid_cell_size <= 0:
-            raise ValueError("Grid cell size must be finite and positive")
         if not isinstance(self.beams, int) or self.beams < 1:
             raise ValueError("LiDAR beams must be a positive integer")
         if not isinstance(self.frequency, int) or self.frequency < 1:
@@ -97,16 +90,7 @@ class MountedLidar:
         x, y, z = REAL_CAR_MOUNT
         self.mount_position = config.mount_position or (x - wheelbase / 2, y, z)
         self.mount = wp.transform(self.mount_position, wp.quat_rpy(*config.mount_rpy))
-        if config.backend == "grid":
-            if not isinstance(track, (OvalTrack, MapTrack)):
-                raise ValueError("Grid LiDAR requires an oval or PNG track")
-            from .distance_field import GridScene, DistanceField
-            field = track.distance_field() if isinstance(track, MapTrack) else DistanceField.oval(track, config.grid_cell_size)
-            self.scene = GridScene(field, device=device)
-        elif isinstance(track, MapTrack):
-            raise ValueError("PNG maps use grid LiDAR; choose backend='grid'")
-        elif isinstance(track, (OvalTrack, LayeredTrack)):
-            # Layered decks overhang the floor, so they need the mesh, not a height field.
+        if isinstance(track, (MapTrack, LayeredTrack)):
             self.scene = Scene(*track.mesh(), device=device)
         else:
             # Cover every possible floor hit within range inside the enclosure.
@@ -125,27 +109,11 @@ class MountedLidar:
         """Borrowed Scan buffers; the next scan overwrites them on the same device."""
         return self.sensor.result
 
-    @property
-    def algorithm(self):
-        return self.scene.algorithm if self.config.backend == "grid" else "mesh-bvh"
-
-    def reset_statistics(self):
-        if self.config.backend == "grid":
-            self.sensor.reset_statistics()
-
-    def diagnostics(self):
-        return self.sensor.diagnostics() if self.config.backend == "grid" else None
-
-    def update(self, state, timestamp, active=None):
-        if active is not None and self.config.backend != "grid":
-            raise ValueError("Selected-car scans require grid LiDAR")
+    def update(self, state, timestamp):
         wp.launch(_mount_pose, dim=self.batch_size, inputs=[state.body_q, self.mount],
                   outputs=[self.poses, self.sensor.origins, self.sensor.rotations],
                   device=self.scene.device)
-        if active is None:
-            self.sensor.scan_device(self.sensor.origins, self.sensor.rotations)
-        else:
-            self.sensor.scan_device(self.sensor.origins, self.sensor.rotations, active=active)
+        self.sensor.scan_device(self.sensor.origins, self.sensor.rotations)
         self.timestamp = float(timestamp)
 
     def snapshot(self):

@@ -14,8 +14,6 @@ from scipy.ndimage import convolve, distance_transform_edt, gaussian_filter1d, l
 from scipy.spatial import cKDTree
 from skimage.morphology import skeletonize
 
-from .distance_field import DistanceField
-from .terrain import OvalTrack
 
 _ROUTE_ERROR = ("Cannot infer one closed route from this PNG. Use a single closed track, "
                 "or set centerline to an ordered x,y CSV in the map JSON")
@@ -141,7 +139,8 @@ class MapTrack:
     """Flat occupancy track; occupied/unknown cells become finite-height walls.
 
     Collision uses a conservative circle enclosing the entire box chassis.
-    One image pixel is one grid sample; no sensor triangle mesh is built.
+    One image pixel is one grid sample. LiDAR and replay use a wall mesh traced
+    around the occupied pixels.
     """
     elevation = 0.0
     frequency = 0.0
@@ -213,27 +212,18 @@ class MapTrack:
         poses[:, 5], poses[:, 6] = np.sin(heading / 2), np.cos(heading / 2)
         return poses
 
-    def distance_field(self):
-        # Add an empty sample border required by the bounded ray marcher.
-        shape = np.array(self.free.shape) + 4
-        surface = np.zeros(shape, bool)
-        walls = np.zeros(shape, bool)
-        surface[2:-2, 2:-2] = True
-        walls[2:-2, 2:-2] = ~self.free
-        origin = np.array(self.origin) - 1.5 * self.resolution
-        return DistanceField(np.zeros(shape, np.float32), surface, walls,
-                             tuple(origin), self.resolution, self.barrier_height)
-
     def mesh_parts(self):
-        # Replay-only side walls use the same bilinear wall zero contour as the
-        # sensor (marching squares); no mesh is used by physics or LiDAR.
+        """Road plane and vertical walls along the boundary between free and occupied pixels."""
         from skimage.measure import find_contours
-        field = self.distance_field()
-        from .distance_field import _signed_distance
-        sdf = _signed_distance(field.walls, field.cell_size)
+        # Two empty samples around the map close every contour.
+        walls = np.pad(~self.free, 2)
+        # Signed distance between sample centers: its zero contour runs halfway between
+        # a free and an occupied sample.
+        sdf = np.where(walls, .5 - distance_transform_edt(walls), distance_transform_edt(~walls) - .5)
+        origin = np.array(self.origin) - 1.5 * self.resolution
         vertices, faces = [], []
         for contour in find_contours(sdf, 0):
-            points = np.asarray(field.origin) + contour * self.resolution
+            points = origin + contour * self.resolution
             for a, b in zip(points[:-1], points[1:]):
                 offset = len(vertices)
                 vertices.extend([[*a, 0], [*b, 0], [*b, self.barrier_height], [*a, self.barrier_height]])
@@ -243,6 +233,11 @@ class MapTrack:
                          [x+self.length, y+self.width, 0], [x, y+self.width, 0]], np.float32)
         return {"road": (road, np.array([[0, 1, 2], [0, 2, 3]], np.int32)),
                 "walls": (np.array(vertices, np.float32), np.array(faces, np.int32))}
+
+    def mesh(self):
+        """LiDAR geometry: the replay parts as one mesh."""
+        (road, road_faces), (walls, wall_faces) = self.mesh_parts().values()
+        return np.concatenate((road, walls)), np.concatenate((road_faces, wall_faces + len(road)))
 
     def state_dict(self):
         return {"kind": "png", "name": self.name, "shape": list(self.free.shape),
@@ -259,8 +254,12 @@ class MapTrack:
 
 
 def load_map(path):
-    """Load a JSON map description, or a PNG with a same-stem JSON sidecar."""
+    """Load a JSON map description, a PNG with a same-stem JSON sidecar, or a layered
+    Cartographer map's <prefix>_layers.json (see scan_layers)."""
     path = Path(path)
+    if path.name.endswith("_layers.json"):
+        from .scan_layers import load_layered_map
+        return load_layered_map(path)
     if path.suffix.lower() == ".png":
         path = path.with_suffix(".json")
     config = json.loads(path.read_text())
@@ -313,7 +312,9 @@ def restore_track(state):
     if state.get("kind") == "layered":
         from .layers import LayeredTrack
         return LayeredTrack.from_state_dict(state)
-    return MapTrack.from_state_dict(state) if state.get("kind") == "png" else OvalTrack(**state)
+    if state.get("kind") == "png":
+        return MapTrack.from_state_dict(state)
+    raise ValueError("Unsupported track; the oval track was removed (retrain on the bridge or a map)")
 
 
 def main(argv=None):

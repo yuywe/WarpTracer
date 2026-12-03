@@ -32,7 +32,8 @@ class Vehicle:
     width: float = 0.26
     height: float = 0.12
     mass: float = 3.2
-    friction: float = 0.6
+    # Grip limit 1.27 g = 12.5 m/s^2, the real car's lateral grip (12-13 m/s^2, warporacer's Nov 22 measurement)
+    friction: float = 1.27
 
     def __post_init__(self):
         if not np.isfinite((self.length, self.width, self.height, self.mass, self.friction)).all():

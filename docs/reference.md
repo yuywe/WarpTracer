@@ -17,7 +17,7 @@ second environment. Only LiDAR is instantiated; camera code is not used.
 | Rate | CLI demos/presets: 60 Hz; Python `LidarConfig()`: 30 Hz; independent of pose recording rate |
 | Mount translation | The real car's 0.2733 m forward, 0.096 m up from the rear-axle center (`base_link`); with the 0.32 m wheelbase, 0.1133 m forward of and 0.096 m above the chassis center |
 | Mount orientation | Aligned with the chassis; follows its yaw, pitch, and roll |
-| Scanned surfaces | Room: walls/floor; oval: road and continuous barriers |
+| Scanned surfaces | Room: walls/floor; maps and layered tracks: their road and wall mesh |
 | Host vehicle | Excluded from the ray-casting mesh |
 | Replay | Up to 180 returns and 30 ray lines; all beams are saved |
 
@@ -25,11 +25,9 @@ The room's static sensor mesh is built once from `Track.barriers()`, so wall dim
 and positions match physics and playback. A floor patch extends beyond the walls
 by the maximum sensing range. This covers floor hits while the car is inside the
 enclosure. The added ray-casting mesh has 50 triangles and is never rendered.
-The oval instead scans the shared road/barrier mesh described in [tracks](tracks.md).
-The optional `LidarConfig(backend="grid")` uses EDT clearance-guided 3D ray
-marching on the oval, with the same device scan interface. The unchanged
-`racesense3d` package remains the mesh reference. Grid geometry approximates the
-rendered road; see [accuracy and limits](grid-lidar.md).
+PNG maps scan vertical walls traced halfway between free and occupied pixels, the
+same mesh replay draws. Layered tracks scan their road, wall and deck mesh (see
+[layered tracks](layers.md)).
 
 Each scan uses the composed **world-from-body × body-from-sensor** transform.
 The pose and ray-casting kernels run on the simulation device; sensing adds no
@@ -41,8 +39,9 @@ too-near surfaces still occlude anything behind them.
 from warptracer.lidar import LidarConfig
 from warptracer.simulation import Simulation
 
-sim = Simulation(scenario="circle", lidar=LidarConfig(), device="cpu")
-trajectory = sim.run(duration=10)
+sim = Simulation(lidar=LidarConfig(), device="cpu")
+circle = lambda sim, time: sim.set_target_speed(1.0, steering=0.25)
+trajectory = sim.run(duration=10, controller=circle)
 scans = trajectory.lidar
 print(scans.ranges.shape)   # (301, 108): initial scan plus 30 scans/s
 points = scans.points(30)  # scan at 1 second, world XYZ; invalid returns are NaN
@@ -72,24 +71,29 @@ until the next scan, while pose frames follow their own timeline.
 
 ## Driving model
 
-Cars are a single 0.52 × 0.26 × 0.12 m, 3.2 kg box. Driving uses a 12 × 6 m clear
-area, or 8 × 8 m for the circle demo. There are no wheel meshes or joints.
+Cars are a single 0.52 × 0.26 × 0.12 m, 3.2 kg box. Without a track, `Simulation`
+uses a flat 12 × 6 m walled room, the test arena. There are no wheel meshes or joints.
 
 | Part | Lean physics |
 | --- | --- |
-| Motion | Planar bicycle; surface-following height/tilt on the oval and layered tracks |
+| Motion | Planar bicycle; surface-following height/tilt on layered tracks |
 | Tire forces | Two axles with slip-velocity damping and shared longitudinal/lateral grip budgets |
 | Steering | Front axle, ±0.418 rad limit, 1.5 rad/s rate limit |
-| Acceleration/braking | Grip-limited propulsion; brake opposes forward motion |
+| Acceleration/braking | 8 m/s² propulsion and 9 m/s² braking, within a 12.5 m/s² grip limit (friction 1.27); speed commands followed with a 0.1 s lag (`speed_gain` 10) |
 | Support | Height/normal constrained to road; flat in the room |
-| Walls | Chassis footprint kept inside the room, oval lane or map free space; stop on contact |
+| Walls | Chassis footprint kept inside the room, map free space or layer road; stop on contact |
 | Integration | One Warp kernel per substep, or fused substeps via TransitionRunner |
 | Sensors/viewer | 3D LiDAR and Warp OpenGL playback |
 
 The model uses an implicit lateral/yaw force prediction to handle stiffness at low
-speeds, then clips forces to the available grip. It is an illustrative racing
-model, not calibrated F1TENTH dynamics. It has no suspension, free fall, wheel
-spin, Ackermann linkage, or reverse throttle. The oval and layered tracks constrain
+speeds, then clips forces to the available grip. Acceleration, braking, the speed
+lag and the grip limit are the real car's, measured by warporacer (Nov 22, four
+AUTO runs: 8 and 9 m/s², 80 ms plus 20 ms dead time, 12–13 m/s² lateral); the
+footprint, mass, tire stiffness and 1.5 rad/s steering rate are illustrative, and
+steering responds without the car's measured delay. Below the grip limit, equal
+front and rear axles make steady cornering match the kinematic bicycle, as
+warporacer's model does. It has no suspension, free fall, wheel
+spin, Ackermann linkage, or reverse throttle. Layered tracks constrain
 height/tilt to the road, and gravity acts along the slope: `g` times the chassis
 forward/left axes' Z components adds to `u`/`v`, so cars slow uphill, speed up
 downhill and can roll backward. Unused brake force holds against the slope, so a
@@ -107,7 +111,7 @@ not distinct collisions. See [LiDAR navigation](navigation.md) for the controlle
 ```python
 from warptracer.simulation import Simulation
 
-sim = Simulation(scenario="drive", device="cpu")
+sim = Simulation(device="cpu")
 sim.set_action(throttle=0.4, brake=0.0, steering=0.15)
 for _ in range(240):
     sim.step()  # advances one physics timestep; inputs persist
@@ -135,10 +139,10 @@ trajectory = sim.run(duration=4, controller=driver)
 ```
 
 `run()` starts from reset; it does not continue an earlier manual run. `reset()`
-clears controls and steering state. Without a callback, named driving scenarios
-use their scripted speed/steering requests; `drive` stays neutral. Headless
-physics makes no per-step state copies to the CPU. Scripted demos launch each
-physics step; the disparity demo uses captured transitions by default. Use the
+clears controls and steering state, so without a callback the car stays neutral.
+Headless physics makes no per-step state copies to the CPU. A callback run
+launches each physics step; the disparity demo uses captured transitions by
+default. Use the
 [transition runner](benchmarking.md#python-batch-api) for graph execution and batches.
 
 `DriveConfig` in `driving.py` holds the force parameters, `Track` and `Vehicle`

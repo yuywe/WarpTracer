@@ -77,7 +77,7 @@ def test_policy_updates_are_finite_and_rollout_observations_are_copies():
     initial = {k: v.clone() for k, v in trainer.agent.state_dict().items()}
     result = trainer.iterate()
     assert all(np.isfinite(v) for v in result.values() if isinstance(v, (float, int)))
-    assert result['transitions'] == 32 and result['lidar_exhaustions'] == 0
+    assert result['transitions'] == 32 and result['rollout_seconds'] > 0
     assert any(not torch.equal(v, trainer.agent.state_dict()[k]) for k, v in initial.items())
     stored = trainer.buffer['observations'].clone()
     trainer.env.step(torch.ones(4, 2))
@@ -125,5 +125,5 @@ def test_cuda_rollout_and_optimizer_on_torch_stream(stream_kind):
         assert env._capture_stream.cuda_stream != stream.cuda_stream
         trainer = PPO(env,PPOConfig(rollout_steps=8,epochs=1,minibatches=2,hidden=32))
         metrics = trainer.iterate()
-    assert metrics['transitions'] == 64 and metrics['lidar_exhaustions'] == 0
+    assert metrics['transitions'] == 64 and metrics['rollout_seconds'] > 0
     assert np.isfinite(metrics['approx_kl'])

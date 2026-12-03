@@ -41,7 +41,7 @@ def reference_scan(track, origin, directions, near, far):
 
 
 def test_known_wall_ranges_and_rotated_mount_offset():
-    sim = Simulation(track=Track(), scenario="drive", device="cpu",
+    sim = Simulation(track=Track(), device="cpu",
                      lidar=LidarConfig(beams=3, fov_degrees=180))
     forward = sim.lidar.mount_position[0]
     pose, values, valid = sim.lidar.snapshot()
@@ -62,7 +62,7 @@ def test_known_wall_ranges_and_rotated_mount_offset():
 @pytest.mark.parametrize("pitch,near,hit", [(np.pi/2, .021, True),
                                            (np.pi/2, .5, False), (-np.pi/2, .021, False)])
 def test_mount_pitch_floor_and_invalid_returns(pitch, near, hit):
-    sim = Simulation(scenario="drive", device="cpu",
+    sim = Simulation(device="cpu",
                      lidar=LidarConfig(beams=1, mount_rpy=(0, pitch, 0), near=near))
     pose, values, valid = sim.lidar.snapshot()
     assert valid[0] == hit
@@ -71,7 +71,7 @@ def test_mount_pitch_floor_and_invalid_returns(pitch, near, hit):
 
 def test_full_body_and_mount_rotation_composition():
     config = LidarConfig(beams=9, mount_position=(.1, .02, .08), mount_rpy=(.1, .2, -.3))
-    sim = Simulation(scenario="drive", device="cpu", lidar=config)
+    sim = Simulation(device="cpu", lidar=config)
     q = sim.state.body_q.numpy()
     q[0] = [.2, -.3, .5, *wp.quat_rpy(.2, -.15, .6)]
     sim.state.body_q.assign(q)
@@ -87,11 +87,19 @@ def test_full_body_and_mount_rotation_composition():
     np.testing.assert_array_equal(valid, mask)
 
 
-@pytest.mark.parametrize("scenario", ["accelerate-brake", "circle", "s-turn"])
+# Speed and steering requests over time: straight, a circle, and a weave.
+DRIVES = {
+    "straight": lambda sim, t: sim.set_target_speed(1.8 if .5 <= t < 2.5 else 0.),
+    "circle": lambda sim, t: sim.set_target_speed(1. if t >= .5 else 0., steering=.25),
+    "weave": lambda sim, t: sim.set_target_speed(.9, steering=.25 * np.sin(2 * np.pi * t / 4)),
+}
+
+
+@pytest.mark.parametrize("drive", DRIVES)
 @pytest.mark.parametrize("beams", [108, 1080])
-def test_moving_scans_match_analytic_geometry(scenario, beams):
-    sim = Simulation(scenario=scenario, device="cpu", lidar=LidarConfig(beams=beams))
-    tr = sim.run(3)
+def test_moving_scans_match_analytic_geometry(drive, beams):
+    sim = Simulation(device="cpu", lidar=LidarConfig(beams=beams))
+    tr = sim.run(3, controller=DRIVES[drive])
     scans = tr.lidar
     np.testing.assert_array_equal(scans.times, tr.times)
     assert scans.ranges.shape == (91, beams)
@@ -111,7 +119,7 @@ def test_moving_scans_match_analytic_geometry(scenario, beams):
 
 
 def test_scan_cadence_independent_of_recording_and_headless():
-    sim = Simulation(scenario="drive", device="cpu", lidar=LidarConfig(frequency=20))
+    sim = Simulation(device="cpu", lidar=LidarConfig(frequency=20))
     tr = sim.run(.13, record_fps=30)
     np.testing.assert_allclose(tr.lidar.times, [0, .05, .1])
     assert len(tr.times) == 5 and tr.times[-1] > tr.lidar.times[-1]
@@ -129,8 +137,8 @@ def test_scan_cadence_independent_of_recording_and_headless():
 def test_sensing_does_not_change_vehicle_motion():
     outputs = []
     for config in (None, LidarConfig()):
-        sim = Simulation(scenario="circle", device="cpu", lidar=config)
-        outputs.append(sim.run(1))
+        sim = Simulation(device="cpu", lidar=config)
+        outputs.append(sim.run(1, controller=DRIVES["circle"]))
     np.testing.assert_array_equal(outputs[0].poses, outputs[1].poses)
     np.testing.assert_array_equal(outputs[0].velocities, outputs[1].velocities)
 
@@ -140,7 +148,7 @@ def test_invalid_lidar_configuration_and_full_circle():
         with pytest.raises(ValueError):
             LidarConfig(**kwargs)
     with pytest.raises(ValueError):
-        Simulation(scenario="drive", device="cpu", lidar=LidarConfig(frequency=31))
+        Simulation(device="cpu", lidar=LidarConfig(frequency=31))
     rays = LidarConfig(beams=360, fov_degrees=360).rays()
     assert not np.allclose(rays.directions[0], rays.directions[-1])
 
@@ -149,7 +157,7 @@ def test_invalid_lidar_configuration_and_full_circle():
 def test_cuda_mounted_scan_agrees_with_cpu():
     values = []
     for device in ("cpu", "cuda:0"):
-        sim = Simulation(scenario="drive", device=device, lidar=LidarConfig())
+        sim = Simulation(device=device, lidar=LidarConfig())
         values.append(sim.lidar.snapshot())
     np.testing.assert_array_equal(values[0][2], values[1][2])
     np.testing.assert_allclose(values[0][1], values[1][1], atol=1e-4)

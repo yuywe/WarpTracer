@@ -11,7 +11,10 @@ import time
 import torch
 from torch import nn
 from torch.nn import functional as F
-import warp as wp
+
+# 2: actions move speed/steering setpoints and observations add them (116 values);
+# version 1 policies steered and throttled directly and must be retrained.
+CHECKPOINT_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -56,7 +59,7 @@ def _network(inputs, hidden, outputs, head_gain):
 
 
 class ActorCritic(nn.Module):
-    def __init__(self, obs_dim=114, action_dim=2, hidden=128):
+    def __init__(self, obs_dim=116, action_dim=2, hidden=128):
         super().__init__()
         self.actor = _network(obs_dim, hidden, action_dim, .01)
         self.critic = _network(obs_dim, hidden, 1, 1.0)
@@ -143,8 +146,6 @@ class PPO:
     @torch.no_grad()
     def collect(self):
         self.episode_stats.zero_()
-        with self.env._scope():
-            self.env.sim.lidar.reset_statistics()
         b, e = self.buffer, self.env
         for t in range(self.config.rollout_steps):
             # Public env outputs are borrowed buffers, so store a COPY before step.
@@ -203,12 +204,6 @@ class PPO:
         advantages, returns = self.collect()
         self._sync()
         collected = time.perf_counter()
-        sensor = self.env.sim.lidar.sensor
-        # Only the grid marcher can exhaust a ray; mesh LiDAR (layered tracks) cannot.
-        marched = hasattr(sensor, "limit_counts")
-        exhaustion = int(wp.to_torch(sensor.limit_counts).sum().item()) if marched else 0
-        if exhaustion:
-            raise RuntimeError(f"PPO rollout contained {exhaustion} exhausted LiDAR rays; not updating from incomplete scans")
         if not torch.isfinite(advantages).all() or not torch.isfinite(returns).all():
             raise RuntimeError("Nonfinite rollout returns/advantages")
         metrics, stopped = self.update(advantages, returns)
@@ -228,19 +223,17 @@ class PPO:
                 "mean_episode_laps": laps / episodes if episodes else None,
                 "rollout_seconds": collected-start, "update_seconds": end-collected,
                 "rollout_transitions_per_second": self.batch_size / (collected-start),
-                "training_transitions_per_second": self.batch_size / (end-start),
-                "lidar_exhaustions": exhaustion,
-                "max_march_iterations": int(wp.to_torch(sensor.iteration_maxima).max().item()) if marched else None}
+                "training_transitions_per_second": self.batch_size / (end-start)}
 
     def state_dict(self):
-        return {"format_version": 1, "ppo_config": asdict(self.config), "agent": self.agent.state_dict(),
+        return {"format_version": CHECKPOINT_VERSION, "ppo_config": asdict(self.config), "agent": self.agent.state_dict(),
                 "optimizer": self.optimizer.state_dict(), "iteration": self.iteration,
                 "global_step": self.global_step, "environment": self.env.state_dict(),
                 "torch_rng": torch.get_rng_state(),
                 "cuda_rng": torch.cuda.get_rng_state(self.env.torch_device) if self.env.device.is_cuda else None}
 
     def load_state_dict(self, state):
-        if state.get("format_version") != 1 or state["ppo_config"] != asdict(self.config):
+        if state.get("format_version") != CHECKPOINT_VERSION or state["ppo_config"] != asdict(self.config):
             raise ValueError("Checkpoint PPO settings/version do not match")
         self.agent.load_state_dict(state["agent"])
         self.optimizer.load_state_dict(state["optimizer"])

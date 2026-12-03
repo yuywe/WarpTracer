@@ -11,7 +11,7 @@ from warptracer.simulation import Simulation
 @pytest.mark.parametrize("device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.skipif(
     not wp.is_cuda_available(), reason="CUDA driver unavailable"))])
 def test_graph_matches_eager_with_live_commands_and_reset(device):
-    runners = [TransitionRunner(Simulation(scenario="drive", device=device,
+    runners = [TransitionRunner(Simulation(device=device,
                    lidar=LidarConfig(frequency=60)), backend=b) for b in ("eager", "graph")]
     for repeat in range(2):
         for r in runners:
@@ -30,7 +30,7 @@ def test_graph_matches_eager_with_live_commands_and_reset(device):
 
 
 def test_runner_rejects_bad_substeps_and_sensor_schedule():
-    sim = Simulation(scenario="drive", device="cpu", lidar=LidarConfig())
+    sim = Simulation(device="cpu", lidar=LidarConfig())
     with pytest.raises(ValueError, match="positive"):
         TransitionRunner(sim, substeps=0)
     with pytest.raises(ValueError, match="LiDAR"):
@@ -39,8 +39,8 @@ def test_runner_rejects_bad_substeps_and_sensor_schedule():
 
 @pytest.mark.parametrize("backend", ["eager", "graph"])
 def test_odd_substeps_match_single_steps(backend):
-    reference = Simulation(scenario="drive", device="cpu")
-    candidate = Simulation(scenario="drive", device="cpu")
+    reference = Simulation(device="cpu")
+    candidate = Simulation(device="cpu")
     for sim in (reference, candidate):
         sim.set_action(throttle=.5, steering=.1)
     runner = TransitionRunner(candidate, backend=backend, substeps=3, integrator="fused")

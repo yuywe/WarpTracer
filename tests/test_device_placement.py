@@ -12,7 +12,6 @@ from warptracer.lidar import LidarConfig
 from warptracer.maps import load_map
 from warptracer.scene import Track
 from warptracer.simulation import Simulation
-from warptracer.terrain import OvalTrack
 
 pytestmark = pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA driver unavailable")
 
@@ -59,23 +58,22 @@ def assert_on_cuda(sim, advance, spy):
     assert readbacks == []
 
 
-@pytest.mark.parametrize("track", [Track(length=12, width=6), OvalTrack(), figure_eight_bridge()],
-                         ids=["room", "oval", "bridge"])
+@pytest.mark.parametrize("track", [Track(length=12, width=6), figure_eight_bridge()], ids=["room", "bridge"])
 def test_lean_physics_defaults_to_cuda(track, spy):
-    sim = Simulation(track=track, scenario="drive")
+    sim = Simulation(track=track)
     assert_on_cuda(sim, sim.step, spy)
     assert spy[0]
 
 
 def test_png_map_physics_defaults_to_cuda(png_track, spy):
-    sim = Simulation(track=png_track, scenario="drive")
+    sim = Simulation(track=png_track)
     assert_on_cuda(sim, sim.step, spy)
     assert spy[0]
 
 
 @pytest.mark.parametrize("integrator", ["unfused", "fused"])
 def test_transitions_with_lidar_stay_on_cuda(integrator, spy):
-    sim = Simulation(track=figure_eight_bridge(), scenario="drive",
+    sim = Simulation(track=figure_eight_bridge(),
                      lidar=LidarConfig(beams=64, frequency=60))
     runner = TransitionRunner(sim, backend="eager", substeps=4, integrator=integrator)
     assert_on_cuda(sim, runner.advance, spy)

@@ -12,7 +12,6 @@ from scipy.spatial.transform import Rotation
 from .layers import LayeredTrack
 from .maps import MapTrack, restore_track, track_state
 from .scene import Track, Vehicle
-from .terrain import OvalTrack
 
 # WarpTracer's world is Z-up (X forward, Y left); the installed Warp 1.17 OpenGL
 # renderer's up_axis="Z" mode disagrees with itself (its camera and its shape
@@ -41,8 +40,7 @@ def save_recording(trajectory, track, vehicle, path):
     path = Path(path).with_suffix(".npz")
     path.parent.mkdir(parents=True, exist_ok=True)
     scene = {"version": 1, "track_kind": "png" if isinstance(track, MapTrack) else
-             "layered" if isinstance(track, LayeredTrack) else
-             "oval" if isinstance(track, OvalTrack) else "room",
+             "layered" if isinstance(track, LayeredTrack) else "room",
              "track": track_state(track), "vehicle": asdict(vehicle)}
     arrays = dict(times=trajectory.times, poses=trajectory.poses, velocities=trajectory.velocities,
                   actions=trajectory.actions, scene_json=np.array(json.dumps(scene)),
@@ -138,7 +136,7 @@ def _make_renderer(track, *, headless, fps, width, height, device, follow_height
 
 def _draw_track(renderer, track):
     identity = _quat_to_gl((0., 0., 0., 1.))
-    if isinstance(track, (OvalTrack, MapTrack, LayeredTrack)):
+    if isinstance(track, (MapTrack, LayeredTrack)):
         colors = {"road": (.28, .30, .33), "structure": (.45, .40, .34)}
         # Warp 1.17's flat-shading path scrambles the layered meshes' triangles.
         # Their quads share no vertices, so smooth shading still renders flat faces.

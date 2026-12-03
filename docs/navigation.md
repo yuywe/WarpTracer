@@ -6,9 +6,11 @@ Run from the repository root:
 uv run warptracer demo
 ```
 
-This runs 30 simulated seconds with 108 beams at 60 Hz, using CUDA when available
-and otherwise CPU. Run `uv run warptracer view outputs/disparity.npz` for native Warp
-playback on your GPU machine, or add `--video` to the demo for Colab. The NPZ retains poses, applied controls and scans; the JSON records
+This drives the bridge figure eight ([layered tracks](layers.md)) for 120 simulated
+seconds with 108 beams at 60 Hz, using CUDA when available and otherwise CPU. Add
+`--map` to drive a PNG map or a layered Cartographer map instead. Run
+`uv run warptracer view outputs/bridge.npz` for native Warp playback on your GPU
+machine, or add `--video` to the demo for Colab. The NPZ retains poses, applied controls and scans; the JSON records
 controller settings and `wall_contact_substeps`. This counter counts every
 physics substep touching a wall, including contacts inside a fused transition.
 It is not a count of distinct crashes.
@@ -31,34 +33,23 @@ low wall and hit nothing. The sensor's validity mask does not distinguish a miss
 from a near-clipped obstacle, so an obstacle nearer than the sensor minimum also
 reads as open. A scan with no returns at all stops the car.
 
-Smooth room corners may have no range disparity. An additional corner rule starts
-a turn before clearance drops below a turning-diameter allowance, including
-steering response time and margins. It chooses the more open side and holds the
-turn until forward clearance recovers. Corner targets use a real beam inside the
-search sector and its filtered clearance, including the same braking and stop
-checks. Turn hysteresis uses valid sensor ranges up to the sensor's far limit,
-independently of the shorter range cap used to score and extend targets. This
-allows a turn to release even when the scoring cap is below the release threshold.
-This avoids the prototype's tendency to
-drive into a corner and stop. A side-clearance stop remains as a fallback.
+The selected clear ray is converted to a bicycle steering angle with a 2 m bounded
+lookahead (`steering_lookahead` in the Python config), instead of using ray bearing
+directly as steering. Targets come entirely from LiDAR: there is no
+centerline-following controller or map input. The scanner stays aligned with the
+tilted chassis. A side-clearance stop is the fallback.
 
-These are prototype heuristics for the flat enclosure, not a collision guarantee
-or a racing policy. There is no reversing/recovery planner: a blocked or narrow
-situation can leave the car stopped. No map, localization, reward or PPO is used.
+The controller drives closed tracks only (the bridge, PNG maps and layered maps);
+the flat test room is rejected. These are prototype heuristics, not a collision
+guarantee or a racing policy. There is no reversing/recovery planner: a blocked or
+narrow situation can leave the car stopped. No map, localization, reward or PPO is used.
 
-For the elevated oval, use `uv run warptracer demo oval`. The room corner rule
-is disabled on this continuous loop. The selected clear ray is converted to a
-bicycle steering angle with a 2 m bounded lookahead (`steering_lookahead` in the
-Python config), instead of using ray bearing directly as steering. Targets still
-come entirely from LiDAR: there is no centerline-following controller or map
-input. The scanner stays aligned with the tilted chassis. See [track details](tracks.md).
-
-PNG maps (`uv run warptracer demo --map maps/wavy_ring.png`) use the same loop
-steering. Their collision is a circle enclosing the chassis (radius about
+PNG maps (`uv run warptracer demo --map maps/wavy_ring.png`) collide with a
+circle enclosing the chassis (radius about
 0.29 m), so disparities are extended by that radius plus `safety_margin`
 instead of half the car width; otherwise the chosen ray grazes the inner wall
 closer than the collision circle allows. The controller laps smooth tracks such
-as `maps/wavy_ring.png`, but tight hairpins (IV_26, berlin, the F1 circuits)
+as `maps/wavy_ring.png`, but tight hairpins (IV_26, berlin)
 still stop it, because it cannot reverse.
 
 We also reviewed the controller in
@@ -74,7 +65,7 @@ simulation, where each transition produces the next scan.
 ## Execution and configuration
 
 Control consumes the current scan, advances physics, then produces the next scan.
-Reset produces a fresh initial scan and clears the corner-turn state. Control
+Reset produces a fresh initial scan and clears the controller's filtered scan. Control
 runs once per scan, with no scan copies to the CPU. Each batched car has separate
 commands and controller state and cannot see the other cars.
 
@@ -85,10 +76,11 @@ must contain whole transitions.
 ```python
 from warptracer.disparity import DisparityConfig
 from warptracer.execution import TransitionRunner
+from warptracer.layers import figure_eight_bridge
 from warptracer.lidar import LidarConfig
 from warptracer.simulation import Simulation
 
-sim = Simulation(scenario="drive", device="cuda:0", num_envs=256,
+sim = Simulation(track=figure_eight_bridge(), device="cuda:0", num_envs=256,
                  lidar=LidarConfig(beams=108, frequency=60))
 runner = TransitionRunner(sim, backend="graph", integrator="fused", substeps=4,
                           controller="disparity",
@@ -96,7 +88,7 @@ runner = TransitionRunner(sim, backend="graph", integrator="fused", substeps=4,
 runner.advance()
 # runner.navigator.filtered and .goals are borrowed device arrays.
 # .goals contains [target angle radians, best filtered distance meters];
-# both values refer to the selected beam, including corner overrides.
+# both values refer to the selected beam.
 runner.reset()
 ```
 

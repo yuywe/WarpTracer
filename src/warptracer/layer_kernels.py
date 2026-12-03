@@ -7,7 +7,7 @@ wp.set_module_options({"enable_backward": False})
 
 @wp.func
 def surface_rotation(heading: float, gx: float, gy: float):
-    """Chassis frame on a sloped surface; the 2D form of terrain.road_rotation."""
+    """Chassis frame on a sloped surface."""
     normal = wp.normalize(wp.vec3(-gx, -gy, 1.0))
     forward = wp.normalize(wp.vec3(wp.cos(heading), wp.sin(heading), gx * wp.cos(heading) + gy * wp.sin(heading)))
     left = wp.cross(normal, forward)
@@ -98,8 +98,7 @@ def integrate_layers(poses: wp.array(dtype=wp.transform), motion: wp.array(dtype
     count = int(0)
     spacing = .05
     for _ in range(substeps):
-        next_pose, state, control, velocity, unused = bicycle_step(
-            pose, state, command, control, params, 0.0, 0.0, 2, wp.vec4(), 0.0)
+        next_pose, state, control, velocity = bicycle_step(pose, state, command, control, params)
         a, b = wp.transform_get_translation(pose), wp.transform_get_translation(next_pose)
         hit = 0
         if wp.isfinite(b[0]) and wp.isfinite(b[1]):

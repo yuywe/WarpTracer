@@ -9,7 +9,7 @@ from warptracer.simulation import Simulation
 
 
 def test_neutral_support_and_reset():
-    sim = Simulation(scenario="drive", device="cpu")
+    sim = Simulation(device="cpu")
     initial, _ = sim.snapshot()
     tr = sim.run(1)
     np.testing.assert_allclose(tr.poses[-1], initial, atol=1e-4)
@@ -23,9 +23,9 @@ def test_neutral_support_and_reset():
 
 
 def test_throttle_accelerates_and_brake_stops_without_reversing():
-    sim = Simulation(scenario="drive", device="cpu")
+    sim = Simulation(device="cpu")
     def driver(sim, t):
-        sim.set_action(throttle=1 if t < 1 else 0, brake=1 if t >= 1 else 0)
+        sim.set_action(throttle=1 if t < .25 else 0, brake=1 if t >= .25 else 0)
     tr = sim.run(3, controller=driver)
     speed = tr.velocities[:, 0]
     assert 1.6 < speed.max() < 2.1
@@ -33,14 +33,14 @@ def test_throttle_accelerates_and_brake_stops_without_reversing():
     assert abs(speed[-1]) < .02
     assert np.max(np.abs(tr.poses[:, 1])) < 1e-4
     # The car travels less than one meter after braking begins.
-    braking = tr.times >= 1
+    braking = tr.times >= .25
     assert tr.poses[-1, 0] - tr.poses[braking, 0][0] < 1
 
 
 def test_coasting_retains_more_speed_than_braking():
     final = []
     for braking in (False, True):
-        sim = Simulation(scenario="drive", device="cpu")
+        sim = Simulation(device="cpu")
         def driver(sim, t):
             sim.set_action(throttle=float(t < .5), brake=float(braking and t >= .5))
         tr = sim.run(1.5, controller=driver)
@@ -51,7 +51,7 @@ def test_coasting_retains_more_speed_than_braking():
 def test_steering_turns_both_directions_symmetrically():
     results = []
     for direction in (-1, 1):
-        sim = Simulation(scenario="drive", device="cpu")
+        sim = Simulation(device="cpu")
         tr = sim.run(2, controller=lambda sim, t: sim.set_target_speed(1, direction * .25))
         assert direction * tr.poses[-1, 1] > .3
         assert direction * tr.velocities[-1, 5] > .4
@@ -62,13 +62,13 @@ def test_steering_turns_both_directions_symmetrically():
 
 
 def test_no_grip_means_no_propulsion():
-    sim = Simulation(scenario="drive", vehicle=Vehicle(friction=0), device="cpu")
+    sim = Simulation(vehicle=Vehicle(friction=0), device="cpu")
     tr = sim.run(.5, controller=lambda sim, t: sim.set_action(throttle=1, steering=.3))
     assert np.max(np.linalg.norm(tr.velocities[:, :2], axis=1)) < 1e-5
 
 
 def test_controls_clamp_and_reject_invalid_values():
-    sim = Simulation(scenario="drive", device="cpu")
+    sim = Simulation(device="cpu")
     sim.set_action(throttle=2, brake=2, steering=2)
     sim.step()
     applied = sim.applied_controls.numpy()[0]
@@ -81,11 +81,11 @@ def test_controls_clamp_and_reject_invalid_values():
     with pytest.raises(ValueError):
         DriveConfig(wheelbase=0)
     with pytest.raises(ValueError):
-        Simulation(scenario="drive", physics_hz=60, device="cpu")
+        Simulation(physics_hz=60, device="cpu")
 
 
 def test_driven_car_stops_at_wall_under_continued_throttle():
-    sim = Simulation(scenario="drive", track=Track(length=4, width=4), device="cpu")
+    sim = Simulation(track=Track(length=4, width=4), device="cpu")
     tr = sim.run(4, controller=lambda sim, t: sim.set_target_speed(2))
     wall_limit = sim.track.length / 2 - sim.vehicle.length / 2
     assert tr.poses[:, 0].max() == pytest.approx(wall_limit, abs=.01)
@@ -95,8 +95,8 @@ def test_driven_car_stops_at_wall_under_continued_throttle():
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA driver unavailable")
 def test_cuda_driving_accelerates_and_brakes():
-    sim = Simulation(scenario="accelerate-brake", device="cuda:0")
-    tr = sim.run(5)
+    sim = Simulation(device="cuda:0")
+    tr = sim.run(5, controller=lambda sim, t: sim.set_target_speed(1.8 if .5 <= t < 2.5 else 0.))
     assert np.isfinite(tr.poses).all()
     assert tr.velocities[:, 0].max() > 1
     assert abs(tr.velocities[-1, 0]) < .05

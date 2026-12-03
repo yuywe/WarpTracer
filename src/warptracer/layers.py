@@ -179,6 +179,26 @@ class LayeredTrack:
                    deck_thickness=state["deck_thickness"], name=state["name"])
 
 
+def project_route(points, xy, z, index):
+    """Distance from XY points to a stretch (sample indices) of a closed route, and its height there.
+
+    The nearest sample is refined onto its adjacent segments so heights vary smoothly
+    along the road.
+    """
+    distance, nearest = cKDTree(xy[index]).query(points)
+    nearest = index[nearest]
+    best_d, best_z = distance, z[nearest]
+    for step in (-1, 1):
+        a, b = nearest, (nearest + step) % len(xy)
+        ab = xy[b] - xy[a]
+        t = np.clip(((points - xy[a]) * ab).sum(1) / (ab * ab).sum(1), 0, 1)
+        dist = np.linalg.norm(points - (xy[a] + t[:, None] * ab), axis=1)
+        better = dist < best_d
+        best_d = np.where(better, dist, best_d)
+        best_z = np.where(better, z[a] + t * (z[b] - z[a]), best_z)
+    return best_d, best_z
+
+
 def surface_quaternion(heading, gradient):
     """XYZW rotation: X along the heading projected onto the surface, Z along its normal."""
     heading, g = np.asarray(heading, dtype=float), np.asarray(gradient, dtype=float)
@@ -346,22 +366,8 @@ def figure_eight_bridge(radius=3.0, separation=6.0, road_width=2.0, bridge_heigh
     points = nodes.reshape(-1, 2)
 
     def project(extra):
-        """Distance and route height at the nearest point of this layer's route stretch."""
         on_layer = (np.abs(u) >= half - extra) if layer == 0 else (np.abs(u) < half + extra)
-        index = np.flatnonzero(on_layer)
-        distance, nearest = cKDTree(xy[index]).query(points)
-        nearest = index[nearest]
-        # Refine onto the adjacent segment so heights vary smoothly along the road.
-        best_d, best_z = distance, z[nearest]
-        for step in (-1, 1):
-            a, b = nearest, (nearest + step) % len(s)
-            ab = xy[b] - xy[a]
-            t = np.clip(((points - xy[a]) * ab).sum(1) / (ab * ab).sum(1), 0, 1)
-            dist = np.linalg.norm(points - (xy[a] + t[:, None] * ab), axis=1)
-            better = dist < best_d
-            best_d = np.where(better, dist, best_d)
-            best_z = np.where(better, z[a] + t * (z[b] - z[a]), best_z)
-        return best_d, best_z
+        return project_route(points, xy, z, np.flatnonzero(on_layer))
 
     heights, free = [], []
     for layer in (0, 1):

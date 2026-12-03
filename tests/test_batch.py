@@ -14,7 +14,7 @@ DEVICES = ["cpu", pytest.param("cuda:0", marks=pytest.mark.skipif(
 
 
 def runner(n, integrator, backend, substeps, device):
-    return TransitionRunner(Simulation(scenario="drive", device=device,
+    return TransitionRunner(Simulation(device=device,
         num_envs=n, track=Track(length=4, width=4),
         lidar=LidarConfig(beams=27, frequency=240 // substeps)),
         integrator=integrator, backend=backend, substeps=substeps)
@@ -108,7 +108,7 @@ def test_sweep_units_and_40hz_headless(tmp_path):
 
 def test_invalid_batches():
     with pytest.raises(ValueError, match="positive"):
-        Simulation(scenario="drive", device="cpu", num_envs=0)
+        Simulation(device="cpu", num_envs=0)
     r = runner(3, "fused", "eager", 4, "cpu")
     for commands in ([[0, 0, 0, 1]], [[0, 0, 0, -2]] * 3, [[0, 0, 0, np.nan]] * 3):
         with pytest.raises(ValueError):

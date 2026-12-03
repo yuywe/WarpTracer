@@ -46,3 +46,68 @@ def test_resume_removes_log_suffix_beyond_saved_update(tmp_path):
         stream.write('{"iteration":')  # an interrupted log write is also discarded
     main(["smoke", "--updates", "1", "--resume", str(tmp_path / "checkpoint.pt"), "--output", str(tmp_path)])
     assert [json.loads(line)["iteration"] for line in log.read_text().splitlines()] == [1, 2]
+
+
+class _Terminal:
+    def isatty(self):
+        return True
+
+
+def test_wandb_choice_asks_only_at_a_terminal(monkeypatch):
+    from warptracer import train
+    monkeypatch.setattr("builtins.input", lambda prompt: "y")
+    assert train._wants_wandb(False) is False and train._wants_wandb(True) is True
+    assert train._wants_wandb(None) is False  # pytest's stdin is not a terminal
+    monkeypatch.setattr("sys.stdin", _Terminal())
+    assert train._wants_wandb(None) is True
+    monkeypatch.setattr("builtins.input", lambda prompt: "")
+    assert train._wants_wandb(None) is False
+
+
+def test_wandb_run_gets_every_update_and_the_final_evaluation(tmp_path, monkeypatch):
+    from warptracer import train
+
+    class Run:
+        def __init__(self, **settings):
+            self.settings, self.logs, self.finished = settings, [], False
+
+        def log(self, data, step):
+            self.logs.append((step, data))
+
+        def finish(self, exit_code=0):
+            self.finished = True
+
+    class FakeWandb:
+        runs = []
+
+        @classmethod
+        def init(cls, **settings):
+            cls.runs.append(Run(**settings))
+            return cls.runs[-1]
+
+        @staticmethod
+        def Video(path, format):
+            return ("video", path)
+
+    def fake_evaluate(argv):
+        output = tmp_path / "evaluation"
+        assert argv[argv.index("--output") + 1] == str(output) and "--video" in argv
+        output.with_suffix(".json").write_text(json.dumps(
+            {"completed_laps": 2, "return": 5.0, "simulated_seconds": 60.0, "lap_times": [12.0, 10.5],
+             "closest_wall_m": .12}))
+        output.with_suffix(".mp4").write_bytes(b"")
+
+    monkeypatch.setattr(train, "_wandb_login", lambda: FakeWandb)
+    monkeypatch.setattr(train, "evaluate", fake_evaluate)
+    main(["smoke", "--updates", "2", "--wandb", "--output", str(tmp_path)])
+    run, = FakeWandb.runs
+    assert run.settings["project"] == "warptracer" and run.settings["config"]["preset"] == "smoke"
+    updates = [data for _, data in run.logs if "approx_kl" in data]
+    assert [data["iteration"] for data in updates] == [1, 2]
+    assert all(value is not None for data in updates for value in data.values())
+    steps = [step for step, _ in run.logs]
+    assert steps == sorted(steps)
+    final = run.logs[-1][1]
+    assert final["evaluation/completed_laps"] == 2 and final["evaluation/best_lap_seconds"] == 10.5 and final["evaluation/closest_wall_m"] == .12
+    assert final["evaluation/video"] == ("video", str((tmp_path / "evaluation").with_suffix(".mp4")))
+    assert run.finished

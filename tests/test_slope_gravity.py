@@ -10,7 +10,6 @@ from warptracer.layers import figure_eight_bridge
 from warptracer.lean import bicycle_params
 from warptracer.scene import Track, Vehicle
 from warptracer.simulation import Simulation
-from warptracer.terrain import OvalTrack
 
 DEVICES = ["cpu", pytest.param("cuda:0", marks=pytest.mark.skipif(
     not wp.is_cuda_available(), reason="CUDA driver unavailable"))]
@@ -124,15 +123,16 @@ def test_throttle_is_weaker_uphill_and_stronger_downhill():
     for car in speeds.values():
         car.step(count=120)
     up, flat, down = (speeds[grade].state[0][0] for grade in (.1, 0., -.1))
-    # 0.5 s of 2 m/s^2 with and without gravity's contribution.
-    assert flat == pytest.approx(1., abs=1e-3)
-    assert up == pytest.approx(1. - .5 * G * .1 / np.hypot(1, .1), abs=1e-3)
-    assert down == pytest.approx(1. + .5 * G * .1 / np.hypot(1, .1), abs=1e-3)
+    # 0.5 s of full throttle with and without gravity's contribution.
+    flat_speed = .5 * DriveConfig().max_acceleration
+    assert flat == pytest.approx(flat_speed, abs=1e-3)
+    assert up == pytest.approx(flat_speed - .5 * G * .1 / np.hypot(1, .1), abs=1e-3)
+    assert down == pytest.approx(flat_speed + .5 * G * .1 / np.hypot(1, .1), abs=1e-3)
 
 
 def test_flat_ground_has_exactly_no_slope_force():
     drag = .15
-    sim = Simulation(track=Track(length=40, width=10), scenario="drive", device="cpu",
+    sim = Simulation(track=Track(length=40, width=10), device="cpu",
                      drive=DriveConfig(rolling_drag=drag))
     motion = sim.lean_motion.numpy()
     motion[0, 0] = 2.
@@ -142,34 +142,6 @@ def test_flat_ground_has_exactly_no_slope_force():
     expected = 2. * (1 - DT * 4 * drag / sim.vehicle.mass) ** 240
     assert sim.lean_motion.numpy()[0, 0] == pytest.approx(expected, rel=1e-4)
     assert sim.lean_motion.numpy()[0, 1] == 0
-    # Same reading from a perfectly flat oval: the road code adds no gravity either.
-    flat = OvalTrack(elevation=0.)
-    sim = Simulation(track=flat, scenario="drive", device="cpu",
-                     drive=DriveConfig(rolling_drag=drag))
-    motion = sim.lean_motion.numpy()
-    motion[0, 0] = 2.
-    sim.lean_motion.assign(motion)
-    for _ in range(24):
-        sim.step()
-    assert sim.lean_motion.numpy()[0, 0] == pytest.approx(2. * (1 - DT * 4 * drag / sim.vehicle.mass) ** 24, rel=1e-4)
-
-
-@pytest.mark.parametrize("device", DEVICES)
-def test_oval_coasting_trades_speed_for_height(device):
-    # The spawn at x=0 heads +x, straight up the oval's steepest grade.
-    sim = Simulation(track=OvalTrack(), scenario="drive", device=device,
-                     drive=DriveConfig(rolling_drag=1e-6))
-    motion = sim.lean_motion.numpy()
-    motion[0, 0] = 1.5
-    sim.lean_motion.assign(motion)
-    start = sim.state.body_q.numpy()[0, 2]
-    for _ in range(120):
-        sim.step()
-    wp.synchronize_device(sim.device)
-    u = sim.lean_motion.numpy()[0, 0]
-    climbed = sim.state.body_q.numpy()[0, 2] - start
-    assert climbed > .03 and u < 1.5
-    assert .5 * u * u + G * climbed == pytest.approx(.5 * 1.5 ** 2, rel=.01)
 
 
 @pytest.mark.parametrize("device", DEVICES)
@@ -182,11 +154,12 @@ def test_fused_substeps_match_single_steps_on_a_slope(device):
     np.testing.assert_array_equal(single.state[1], fused.state[1])
 
 
-@pytest.mark.parametrize("track", [OvalTrack(), figure_eight_bridge()], ids=["oval", "bridge"])
 @pytest.mark.parametrize("device", DEVICES)
-def test_slope_gravity_keeps_graph_and_fused_parity(device, track):
+def test_slope_gravity_keeps_graph_and_fused_parity(device):
+    track = figure_eight_bridge()
+
     def runner(backend, integrator):
-        sim = Simulation(track=track, scenario="drive", device=device, num_envs=4)
+        sim = Simulation(track=track, device=device, num_envs=4)
         sim.set_action(throttle=.6, steering=.05)
         return TransitionRunner(sim, backend=backend, substeps=4, integrator=integrator)
 
@@ -207,7 +180,7 @@ def test_slope_gravity_keeps_graph_and_fused_parity(device, track):
 def test_bridge_ramp_slows_a_coasting_car():
     # Start on the route's steepest climb, coasting; gravity alone must slow it.
     track = figure_eight_bridge()
-    sim = Simulation(track=track, scenario="drive", device="cpu")
+    sim = Simulation(track=track, device="cpu")
     path = track.path(sim.drive.ride_height(sim.vehicle))
     qx, qy, qz, qw = path[:, 3:].T
     climbing = int(np.argmax(2 * (qx * qz - qy * qw)))

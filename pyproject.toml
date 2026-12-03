@@ -18,6 +18,7 @@ dependencies = [
     "pillow>=10",
     "scikit-image>=0.24",
     "torch==2.8.0",
+    "wandb>=0.19",
 ]
 
 [project.optional-dependencies]
