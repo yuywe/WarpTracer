@@ -13,7 +13,8 @@ def car(**kwargs):
 def test_acceleration_braking_and_fixed_height():
     sim = car()
     tr = sim.run(3, controller=lambda s, t: s.set_action(
-        throttle=float(t < 1), brake=float(t >= 1)))
+        throttle=float(t < .25), brake=float(t >= .25)))
+    # 0.25 s at 8 m/s^2 (less rolling drag), then braking
     assert 1.6 < tr.velocities[:, 0].max() < 2.1
     assert tr.velocities[:, 0].min() > -1e-5
     assert abs(tr.velocities[-1, 0]) < .02

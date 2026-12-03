@@ -105,9 +105,10 @@ disparity controller drives two laps in 120 s with zero wall contacts, and PPO
   on the way up the ramp and speed up on the way down, but it never leaves the
   ground.
 - The disparity controller is unchanged. Measured on
-  the default geometry: about 125 m (two full laps) in 120 s with zero wall contacts,
-  averaging about 0.7 m/s climbing and 1.3 m/s descending. Other geometry needs its
-  own navigation check.
+  the default geometry with the car's measured acceleration and grip: about 137 m
+  (three laps) in 120 s with zero wall contacts, averaging about 1.0 m/s climbing
+  and 1.2 m/s descending; its 1.5 m/s speed cap is the limit. Other geometry needs
+  its own navigation check.
 - PPO trains on the figure eight by default (`uv run warptracer train gpu`), and
   on a mapped layered track with `--map <prefix>_layers.json` (see [PPO](ppo.md)).
   Other generated layered geometry has no CLI option yet.

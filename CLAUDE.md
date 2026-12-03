@@ -74,7 +74,8 @@ unfused eager execution before being trusted for timing — see
 `circle` (a scripted circle used by the physics/LiDAR benchmarks).
 
 **Driving stack.** `scene.py` holds static geometry (`Track` room, `Vehicle`
-dataclasses); `driving.py` holds `DriveConfig` (tire/steering force parameters).
+dataclasses); `driving.py` holds `DriveConfig` (tire/steering force parameters); acceleration,
+braking, speed gain and `Vehicle.friction` (grip) are the real car's, measured by warporacer.
 `Simulation.run()` takes an optional per-step Python controller callback for
 scripted driving. Coordinates are Z-up, X-forward, Y-left; poses are `x,y,z,qx,qy,qz,qw`.
 
@@ -114,8 +115,13 @@ reported throughput.
 (white = drivable) as flat tracks with 1 m walls. A PNG needs a same-stem `.json`
 sidecar giving meters per pixel. The ROS-style `.yaml` files under `maps/` are not
 read by `maps.py`. `train.py` runs batched PPO from LiDAR plus vehicle features
-(presets `smoke`/`gpu`/`large`) on the bridge figure eight by default, or `--map`.
-`rl_env.py` scores progress along the track's route. Checkpoints embed the map
+(presets `smoke`/`gpu`/`large`) on the bridge figure eight by default, or `--map`. Its two
+actions are rates that move a steering and a speed setpoint (`rl_env._commands`), integrated like
+race_stack's `warporacer_node`; the speed loop in `bicycle_step` follows the speed setpoint.
+Checkpoints carry `ppo.CHECKPOINT_VERSION` (2); older ones are rejected with a retrain message.
+`rl_env.py` scores progress along the track's route. At a terminal `train` first asks whether to
+log to Weights & Biases (`--wandb`/`--no-wandb` skip the question; non-TTY stdin, as in tests and
+notebooks, never asks). Checkpoints embed the map
 geometry, so evaluation and resume restore it without the original files. See
 `docs/ppo.md` and `docs/png-maps.md`.
 

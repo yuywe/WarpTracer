@@ -25,7 +25,7 @@ def test_neutral_support_and_reset():
 def test_throttle_accelerates_and_brake_stops_without_reversing():
     sim = Simulation(device="cpu")
     def driver(sim, t):
-        sim.set_action(throttle=1 if t < 1 else 0, brake=1 if t >= 1 else 0)
+        sim.set_action(throttle=1 if t < .25 else 0, brake=1 if t >= .25 else 0)
     tr = sim.run(3, controller=driver)
     speed = tr.velocities[:, 0]
     assert 1.6 < speed.max() < 2.1
@@ -33,7 +33,7 @@ def test_throttle_accelerates_and_brake_stops_without_reversing():
     assert abs(speed[-1]) < .02
     assert np.max(np.abs(tr.poses[:, 1])) < 1e-4
     # The car travels less than one meter after braking begins.
-    braking = tr.times >= 1
+    braking = tr.times >= .25
     assert tr.poses[-1, 0] - tr.poses[braking, 0][0] < 1
 
 

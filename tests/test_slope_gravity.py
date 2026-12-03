@@ -123,10 +123,11 @@ def test_throttle_is_weaker_uphill_and_stronger_downhill():
     for car in speeds.values():
         car.step(count=120)
     up, flat, down = (speeds[grade].state[0][0] for grade in (.1, 0., -.1))
-    # 0.5 s of 2 m/s^2 with and without gravity's contribution.
-    assert flat == pytest.approx(1., abs=1e-3)
-    assert up == pytest.approx(1. - .5 * G * .1 / np.hypot(1, .1), abs=1e-3)
-    assert down == pytest.approx(1. + .5 * G * .1 / np.hypot(1, .1), abs=1e-3)
+    # 0.5 s of full throttle with and without gravity's contribution.
+    flat_speed = .5 * DriveConfig().max_acceleration
+    assert flat == pytest.approx(flat_speed, abs=1e-3)
+    assert up == pytest.approx(flat_speed - .5 * G * .1 / np.hypot(1, .1), abs=1e-3)
+    assert down == pytest.approx(flat_speed + .5 * G * .1 / np.hypot(1, .1), abs=1e-3)
 
 
 def test_flat_ground_has_exactly_no_slope_force():

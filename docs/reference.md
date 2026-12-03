@@ -79,15 +79,20 @@ uses a flat 12 × 6 m walled room, the test arena. There are no wheel meshes or 
 | Motion | Planar bicycle; surface-following height/tilt on layered tracks |
 | Tire forces | Two axles with slip-velocity damping and shared longitudinal/lateral grip budgets |
 | Steering | Front axle, ±0.418 rad limit, 1.5 rad/s rate limit |
-| Acceleration/braking | Grip-limited propulsion; brake opposes forward motion |
+| Acceleration/braking | 8 m/s² propulsion and 9 m/s² braking, within a 12.5 m/s² grip limit (friction 1.27); speed commands followed with a 0.1 s lag (`speed_gain` 10) |
 | Support | Height/normal constrained to road; flat in the room |
 | Walls | Chassis footprint kept inside the room, map free space or layer road; stop on contact |
 | Integration | One Warp kernel per substep, or fused substeps via TransitionRunner |
 | Sensors/viewer | 3D LiDAR and Warp OpenGL playback |
 
 The model uses an implicit lateral/yaw force prediction to handle stiffness at low
-speeds, then clips forces to the available grip. It is an illustrative racing
-model, not calibrated F1TENTH dynamics. It has no suspension, free fall, wheel
+speeds, then clips forces to the available grip. Acceleration, braking, the speed
+lag and the grip limit are the real car's, measured by warporacer (Nov 22, four
+AUTO runs: 8 and 9 m/s², 80 ms plus 20 ms dead time, 12–13 m/s² lateral); the
+footprint, mass, tire stiffness and 1.5 rad/s steering rate are illustrative, and
+steering responds without the car's measured delay. Below the grip limit, equal
+front and rear axles make steady cornering match the kinematic bicycle, as
+warporacer's model does. It has no suspension, free fall, wheel
 spin, Ackermann linkage, or reverse throttle. Layered tracks constrain
 height/tilt to the road, and gravity acts along the slope: `g` times the chassis
 forward/left axes' Z components adds to `u`/`v`, so cars slow uphill, speed up

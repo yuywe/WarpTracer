@@ -152,7 +152,7 @@ def test_4096_car_episode_masks_and_buffer_shapes(device):
     indices = torch.tensor([0,257,1023,4095], device=env.torch_device)
     env.tensors['lengths'][indices] = 3
     env.step(torch.zeros(4096,2,device=env.torch_device))
-    assert env.observation.shape == (4096,114)
+    assert env.observation.shape == (4096,116)
     assert env.tensors['truncated'].sum().item() == 4
     assert (env.tensors['episodes'][indices] == 2).all()
     assert env.tensors['terminated'].sum().item() == 0
@@ -166,7 +166,7 @@ def test_nonfinite_motion_terminates_and_resets_without_nan_observations():
     env.sim.lean_motion.assign(np.array([[float('nan'),0,0,0]],np.float32))
     _,reward,term,trunc = env.step(torch.zeros(1,2))
     assert term[0] == 1 and trunc[0] == 0 and env.tensors['reason'][0] == 5
-    assert reward[0] == -5
+    assert reward[0] == -env.config.collision_penalty
     assert torch.isfinite(env.observation).all() and torch.isfinite(env.final_observation).all()
     assert torch.isfinite(env.tensors['finished_laps']).all()
     assert np.isfinite(env.sim.state.body_q.numpy()).all()
@@ -184,3 +184,53 @@ def test_recording_mode_retains_terminal_pose_and_scan_without_respawn(device, b
     assert env.tensors['progress'][0] > 0
     assert np.linalg.norm(env.sim.state.body_q.numpy()[0, :3] - initial[0, :3]) < .02
     torch.testing.assert_close(env.observation, env.final_observation)
+
+
+def test_actions_move_setpoints_at_warporacer_rates_within_limits():
+    env = RacingEnv(EpisodeConfig(num_envs=1), device='cpu')
+    c = env.config
+    commands = lambda: env.sim.device_commands.numpy()[0]
+    assert tuple(commands()) == (0, 0, 0, c.start_speed)  # straight, at the spawn speed
+    place(env, 0, speed=3.)
+    env.sim.device_commands.assign(np.array([[0, 0, 0, 3.]], np.float32))
+    env.step(torch.tensor([[1., 1.]]))
+    # One 1/60 s transition at full rate; throttle and brake are left to the speed loop.
+    np.testing.assert_allclose(commands(), [0, 0, c.steering_setpoint_rate / 60, 3 + c.speed_setpoint_rate / 60],
+                               rtol=1e-5)
+    obs = env.observation[0]
+    assert obs[114].item() == pytest.approx(commands()[2] / env.sim.drive.max_steering, rel=1e-5)
+    assert obs[115].item() == pytest.approx(commands()[3] / c.max_speed, rel=1e-5)
+    held = commands().copy()
+    env.step(torch.tensor([[float('nan'), 1.]]))
+    np.testing.assert_allclose(commands()[2:], held[2:], rtol=1e-6)  # nonfinite actions hold the setpoints
+    for _ in range(40):
+        env.step(torch.tensor([[1., -1.]]))
+    assert commands()[2] == pytest.approx(env.sim.drive.max_steering)  # steering saturates
+    assert commands()[3] == pytest.approx(c.min_speed)  # the speed setpoint has a floor
+
+
+def test_speed_setpoint_leads_actual_speed_by_at_most_speed_lead():
+    env = RacingEnv(EpisodeConfig(num_envs=1), device='cpu')
+    place(env, 0, speed=0.)
+    env.sim.device_commands.assign(np.array([[0, 0, 0, 1.9]], np.float32))
+    env.step(torch.tensor([[0., 1.]]))
+    # The car barely moves in one step, so the setpoint stops near 0 + speed_lead.
+    speed = env.sim.lean_motion.numpy()[0, 0]
+    assert env.sim.device_commands.numpy()[0, 3] <= max(speed, 0) + env.config.speed_lead + 1e-6
+
+
+def test_cars_pay_for_coming_within_the_wall_margin():
+    rewards, gaps = [], []
+    for offset in (0., .65):  # on the bridge's 2 m road: center, then about 11 cm from the wall
+        env = RacingEnv(EpisodeConfig(num_envs=1), device='cpu')
+        place(env, 0, offset=offset, speed=1.)
+        env.sim.device_commands.assign(np.array([[0, 0, 0, 1.]], np.float32))
+        env.step(torch.zeros(1, 2))  # the first step's progress jumps from the spawn to the placed pose
+        env.step(torch.zeros(1, 2))
+        rewards.append(env.tensors['reward'][0].item())
+        gaps.append(env.tensors['wall_distance'][0].item())
+    c = env.config
+    assert gaps[0] > c.wall_margin and 0 < gaps[1] < c.wall_margin
+    # Same progress at the same speed, so the difference is the wall penalty alone.
+    expected = c.wall_penalty * ((c.wall_margin - gaps[1]) / c.wall_margin) ** 2
+    assert rewards[0] - rewards[1] == pytest.approx(expected, rel=.05)

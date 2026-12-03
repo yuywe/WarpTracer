@@ -15,8 +15,11 @@ from .simulation import Simulation
 from .maps import track_state
 from .layers import LayeredTrack, figure_eight_bridge
 from .map_kernels import route_projection
+from .layer_kernels import box_clearance, layer_clearance
 
 wp.set_module_options({"enable_backward": False})
+
+OUTLINE_SPACING = .05  # m between chassis outline samples, as integrate_layers checks collisions
 
 
 @dataclass(frozen=True)
@@ -26,12 +29,25 @@ class EpisodeConfig:
     max_steps: int = 3600  # 60 seconds at 60 Hz
     stall_steps: int = 600
     start_speed: float = .5
-    max_speed: float = 6.0
+    max_speed: float = 6.0  # speed setpoint cap; observations scale speeds by it
+    # Actions move a steering-angle and a speed setpoint, integrated as race_stack's
+    # warporacer_node does on the car: at most these rates, a speed floor, and a
+    # speed setpoint at most speed_lead ahead of the actual speed.
+    steering_setpoint_rate: float = 3.2  # rad/s at action 0 = ±1
+    speed_setpoint_rate: float = 9.51  # m/s² at action 1 = ±1
+    min_speed: float = 1.0
+    speed_lead: float = 2.0
     lidar_scale: float = 10.0
-    progress_scale: float = 5.0
-    collision_penalty: float = 5.0
+    progress_scale: float = 2.0  # per meter of route, about 92 per lap of the bridge
+    # A crash (or stall) costs this plus the future reward it ends: about 5.7 s of
+    # driving at the bridge's pace (5 cost about 1.8 s, which made risky lines pay).
+    collision_penalty: float = 50.0
     lap_bonus: float = 5.0
     time_penalty: float = .01  # per simulated second
+    # Each step closer than wall_margin m to a wall costs wall_penalty * (overlap / margin)^2,
+    # as in warporacer: about a quarter of a step's progress at 10 cm, a full step's at contact.
+    wall_margin: float = .2
+    wall_penalty: float = .2
 
     def __post_init__(self):
         for name in ("num_envs", "max_steps", "stall_steps"):
@@ -45,21 +61,31 @@ class EpisodeConfig:
             raise ValueError("Episode scales must be finite and positive; speed/time penalty may be zero")
         if self.start_speed > self.max_speed:
             raise ValueError("start_speed must not exceed max_speed")
+        if not np.isfinite([self.wall_margin, self.wall_penalty]).all() or self.wall_margin <= 0                 or self.wall_penalty < 0:
+            raise ValueError("wall_margin must be positive and wall_penalty nonnegative")
+        setpoints = [self.steering_setpoint_rate, self.speed_setpoint_rate, self.min_speed, self.speed_lead]
+        if not np.isfinite(setpoints).all() or min(setpoints) <= 0 or self.min_speed > self.max_speed:
+            raise ValueError("Setpoint rates, min_speed and speed_lead must be positive; min_speed <= max_speed")
 
 
 @wp.kernel
 def _commands(actions: wp.array2d(dtype=float), commands: wp.array(dtype=wp.vec4),
               contacts: wp.array(dtype=int), motion: wp.array(dtype=wp.vec4),
-              steering_max: float, speed_max: float):
+              steering_max: float, steering_step: float, speed_step: float,
+              min_speed: float, max_speed: float, speed_lead: float):
+    """Move each car's steering and speed setpoints by its actions (rates)."""
     i = wp.tid()
-    steering = wp.clamp(actions[i, 0], -1.0, 1.0)
-    longitudinal = wp.clamp(actions[i, 1], -1.0, 1.0)
-    if not wp.isfinite(steering) or not wp.isfinite(longitudinal):
-        steering, longitudinal = 0.0, -1.0
-    if motion[i][0] >= speed_max:
-        longitudinal = wp.min(longitudinal, 0.0)
-    commands[i] = wp.vec4(wp.max(longitudinal, 0.0), wp.max(-longitudinal, 0.0),
-                          steering * steering_max, -1.0)
+    steer = float(actions[i, 0])
+    accelerate = float(actions[i, 1])
+    if not wp.isfinite(steer) or not wp.isfinite(accelerate):
+        steer = 0.0
+        accelerate = 0.0
+    command = commands[i]
+    steering = wp.clamp(command[2] + wp.clamp(steer, -1.0, 1.0) * steering_step, -steering_max, steering_max)
+    ceiling = wp.max(wp.min(max_speed, motion[i][0] + speed_lead), min_speed)
+    speed = wp.clamp(command[3] + wp.clamp(accelerate, -1.0, 1.0) * speed_step, min_speed, ceiling)
+    # A nonnegative speed puts the car's speed loop in charge of throttle and brake.
+    commands[i] = wp.vec4(0.0, 0.0, steering, speed)
     contacts[i] = 0
 
 
@@ -74,7 +100,10 @@ def _score(poses: wp.array(dtype=wp.transform), motion: wp.array(dtype=wp.vec4),
            laps: wp.array(dtype=int), lap_completed: wp.array(dtype=int),
            route_arc: wp.array(dtype=wp.vec2), route_index: wp.array(dtype=int), route_length: float,
            max_steps: int, stall_steps: int, progress_scale: float,
-           collision_penalty: float, lap_bonus: float, time_penalty: float):
+           collision_penalty: float, lap_bonus: float, time_penalty: float,
+           walls: wp.array3d(dtype=float), layers: wp.array(dtype=int), layered: int, origin: wp.vec2,
+           cell: float, length: float, width: float, outline_spacing: float,
+           wall_margin: float, wall_penalty: float, wall_distance: wp.array(dtype=float)):
     i = wp.tid()
     p = wp.transform_get_translation(poses[i])
     m = motion[i]
@@ -105,6 +134,19 @@ def _score(poses: wp.array(dtype=wp.transform), motion: wp.array(dtype=wp.vec4),
     lap = progress[i] >= 2.0 * wp.pi * float(laps[i] + 1) and not failure
     timeout = lengths[i] >= max_steps and not failure
     r = progress_scale * distance - time_penalty / 60.0
+    # Distance from the car to the nearest wall, measured as its track's collision check does:
+    # the chassis outline on its layer, or the circle round it on a PNG map.
+    gap = float(0.0)
+    if finite:
+        if layered != 0:
+            forward = wp.quat_rotate(wp.transform_get_rotation(poses[i]), wp.vec3(1.0, 0.0, 0.0))
+            gap = box_clearance(walls, layers[i], origin, cell, p, wp.atan2(forward[1], forward[0]),
+                                length, width, outline_spacing) - .5 * outline_spacing
+        else:
+            gap = layer_clearance(walls, 0, origin, cell, p) - .5 * wp.sqrt(length * length + width * width)
+    wall_distance[i] = gap
+    near = wp.max((wall_margin - gap) / wall_margin, 0.0)
+    r -= wall_penalty * wp.min(near, 1.0) * wp.min(near, 1.0)
     if failure:
         r = -collision_penalty
     elif lap:
@@ -172,7 +214,8 @@ def _respawn(active: wp.array(dtype=int), path: wp.array(dtype=wp.transform),
         velocities[i] = velocity
         motion[i] = wp.vec4(start_speed, 0.0, 0.0, heading)
         controls[i] = wp.vec3()
-        commands[i] = wp.vec4(0.0, 0.0, 0.0, -1.0)
+        # Setpoints start straight at the spawn speed (the first step lifts it to min_speed).
+        commands[i] = wp.vec4(0.0, 0.0, 0.0, start_speed)
         contacts[i] = 0
         collision[i] = 0
         previous[i] = 2.0 * wp.pi * route_arc[index][0] / route_length
@@ -188,7 +231,8 @@ def _respawn(active: wp.array(dtype=int), path: wp.array(dtype=wp.transform),
 @wp.kernel
 def _observations(ranges: wp.array2d(dtype=float), valid: wp.array2d(dtype=int),
                   poses: wp.array(dtype=wp.transform), motion: wp.array(dtype=wp.vec4),
-                  controls: wp.array(dtype=wp.vec3), observations: wp.array2d(dtype=float),
+                  controls: wp.array(dtype=wp.vec3), commands: wp.array(dtype=wp.vec4),
+                  observations: wp.array2d(dtype=float),
                   beams: int, lidar_scale: float, speed_scale: float, steering_max: float):
     i, j = wp.tid()
     value = float(1.0)
@@ -205,6 +249,10 @@ def _observations(ranges: wp.array2d(dtype=float), valid: wp.array2d(dtype=int),
             value = m[2] / 3.0
         elif k == 3:
             value = controls[i][2] / steering_max
+        elif k == 6:
+            value = commands[i][2] / steering_max  # the setpoints the actions move
+        elif k == 7:
+            value = commands[i][3] / speed_scale
         elif k >= 4:
             # Surface slope along the chassis' forward (k=4) and left (k=5) axes.
             axis = wp.vec3(1.0, 0.0, 0.0)
@@ -243,7 +291,7 @@ class RacingEnv:
         self.num_envs = self.config.num_envs
         self.backend = backend
         self.auto_reset = auto_reset
-        self.obs_dim, self.action_dim = 114, 2
+        self.obs_dim, self.action_dim = 116, 2
         self.graph = None
         self._capture_stream = None
         with self._scope():
@@ -258,6 +306,10 @@ class RacingEnv:
             self.route_layers = wp.array(self.track.route_layers if self.layered else np.zeros(1, np.int32),
                                          dtype=int, device=self.device)
             self.layers = self.sim.layers if self.layered else wp.zeros(1, dtype=int, device=self.device)
+            # Wall clearance for the reward: the layers' grids, or a PNG map's as one layer.
+            self.walls = (self.sim.layer_clearance if self.layered else
+                          wp.array(self.track.clearance[None], dtype=float, device=self.device))
+            self.wall_distance = wp.zeros(self.num_envs, dtype=float, device=self.device)
             self.actions_w = wp.zeros((self.num_envs, 2), dtype=float, device=self.device)
             self.obs_w = wp.zeros((self.num_envs, self.obs_dim), dtype=float, device=self.device)
             self.final_obs_w = wp.zeros_like(self.obs_w)
@@ -272,6 +324,8 @@ class RacingEnv:
             self.observation = wp.to_torch(self.obs_w)
             self.final_observation = wp.to_torch(self.final_obs_w)
             self.tensors = {name: wp.to_torch(value) for name, value in self.buffers.items()}
+            # Recomputed every step, so not part of saved state.
+            self.tensors["wall_distance"] = wp.to_torch(self.wall_distance)
             self.reset()
             if backend == "graph":
                 self._operations()  # load kernels before capture
@@ -325,20 +379,26 @@ class RacingEnv:
         s, c = self.sim, self.config
         scan = s.lidar.result
         wp.launch(_observations, dim=output.shape, inputs=[scan.values, scan.valid,
-            s.state.body_q, s.lean_motion, s.applied_controls, output, 108, c.lidar_scale, c.max_speed,
-            s.drive.max_steering], device=self.device)
+            s.state.body_q, s.lean_motion, s.applied_controls, s.device_commands, output, 108, c.lidar_scale,
+            c.max_speed, s.drive.max_steering], device=self.device)
 
     def _operations(self):
         s, c, b = self.sim, self.config, self.buffers
+        step = 4 * s.dt  # one transition
         wp.launch(_commands, dim=self.num_envs, inputs=[self.actions_w, s.device_commands,
-                  s.wall_contact_substeps, s.lean_motion, s.drive.max_steering, c.max_speed], device=self.device)
+                  s.wall_contact_substeps, s.lean_motion, s.drive.max_steering,
+                  c.steering_setpoint_rate * step, c.speed_setpoint_rate * step,
+                  c.min_speed, c.max_speed, c.speed_lead], device=self.device)
         s._integrate(4)
         wp.launch(_score, dim=self.num_envs, inputs=[s.state.body_q, s.lean_motion, self.path, s.wall_contact_substeps,
             b["previous"], b["progress"], b["lengths"], b["stalls"], b["episode_return"], b["reward"],
             b["terminated"], b["truncated"], b["done"], b["reason"], b["finished_return"],
             b["finished_length"], b["finished_laps"], b["laps"], b["lap_completed"], self.route_arc, self.route_index,
             self.route_length, c.max_steps, c.stall_steps,
-            c.progress_scale, c.collision_penalty, c.lap_bonus, c.time_penalty], device=self.device)
+            c.progress_scale, c.collision_penalty, c.lap_bonus, c.time_penalty,
+            self.walls, self.layers, int(self.layered), wp.vec2(*self.track.origin), self.track.resolution,
+            s.vehicle.length, s.vehicle.width, OUTLINE_SPACING, c.wall_margin, c.wall_penalty,
+            self.wall_distance], device=self.device)
         s.lidar.update(s.state, 0.0)
         self._observe(self.final_obs_w)
         if self.auto_reset:

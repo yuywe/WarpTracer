@@ -209,8 +209,9 @@ def test_map_graph_parity_resets_signed_progress_and_lap(png_map, device):
         for left, right in zip(x, y): torch.testing.assert_close(left, right)
     assert torch.isfinite(a.observation).all()
     assert (a.tensors["episodes"] == 3).all()
-    # Put a stationary car just past the closing segment, with the previous
+    # Put a stopped car just past the closing segment, with the previous
     # position just before it. Reward is continuous across the route wrap.
+    # (Zero actions keep the 1 m/s speed setpoint floor, so it creeps about a millimeter.)
     pose = track.path(a.sim.drive.ride_height(a.sim.vehicle))[0]
     a.sim.state.body_q.assign(np.tile(pose, (4, 1)))
     a.sim.lean_motion.zero_()
@@ -219,7 +220,7 @@ def test_map_graph_parity_resets_signed_progress_and_lap(png_map, device):
     a.tensors["progress"].zero_()
     a.step(torch.zeros(4, 2, device=a.torch_device))
     assert (a.tensors["reward"] > 0).all()
-    assert a.tensors["progress"][0].item() == pytest.approx(.01, abs=1e-5)
+    assert a.tensors["progress"][0].item() == pytest.approx(.01, abs=1e-3)
     a.tensors["progress"].fill_(2*np.pi+.01)
     a.step(torch.zeros(4, 2, device=a.torch_device))
     assert (a.tensors["lap_completed"] == 1).all() and (a.tensors["terminated"] == 0).all()
